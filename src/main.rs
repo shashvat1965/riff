@@ -175,11 +175,31 @@ async fn soloist_probe() {
         }
     };
     log::info!("soloist probe: connected, listening {secs}s");
+    // Commands bounce with "command requires authentication" until Soloist
+    // restores its session; wait for auth_state.logged_in first.
+    let login_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        match tokio::time::timeout_at(login_deadline, events.recv()).await {
+            Ok(Some(v)) => {
+                let ty = v.get("type").and_then(|t| t.as_str()).unwrap_or("?");
+                log::info!("EVENT {ty}: {}", serde_json::to_string(&v).unwrap_or_default());
+                if ty == "auth_state" && v.get("logged_in").and_then(|b| b.as_bool()) == Some(true) {
+                    break;
+                }
+            }
+            _ => {
+                log::warn!("soloist probe: never logged in");
+                sol.shutdown().await;
+                return;
+            }
+        }
+    }
     sol.get_state();
     if let Some(uri) = play {
         // Silent verification: start muted, then play.
         sol.set_volume(0);
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        sol.activate();
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
         log::info!("soloist probe: play {uri}");
         sol.play_uri(&uri);
     }

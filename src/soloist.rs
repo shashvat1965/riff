@@ -173,6 +173,11 @@ impl Soloist {
     pub fn add_to_queue(&self, uri: &str) {
         self.send("add_to_queue", json!({ "uri": uri }));
     }
+    /// Make this the active Connect device (required before `play` with a URI
+    /// switches tracks rather than resuming whatever was last playing).
+    pub fn activate(&self) {
+        self.send("activate", json!({}));
+    }
     pub fn get_state(&self) {
         self.send("get_state", json!({}));
     }
