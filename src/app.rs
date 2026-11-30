@@ -341,6 +341,8 @@ pub enum Drag {
 }
 
 pub struct Root {
+    /// Home filter chip: false = All, true = Music.
+    pub home_music: bool,
     /// (authorize URL, which login) while a browser login is pending.
     pub login_prompt: Option<(String, &'static str)>,
     pub api: Api,
@@ -396,6 +398,7 @@ impl Root {
         window.focus(&root_focus);
 
         let mut this = Self {
+            home_music: false,
             login_prompt: None,
             api,
             engine: EngineState::Connecting,
@@ -1514,7 +1517,12 @@ impl Root {
                     if self.play_failures >= 3 {
                         // Three tracks in a row failing is not a bad track: Spotify is
                         // refusing audio keys to librespot players (librespot #1649).
-                        self.play_notice = Some("Spotify is blocking playback in third-party players".into());
+                        let on_soloist = matches!(&self.engine, EngineState::Ready(e) if e.backend_name() == "soloist");
+                        self.play_notice = Some(if on_soloist {
+                            "Spotify can't play this right now".into()
+                        } else {
+                            "Playback needs Spotify Soloist: run packaging/install-soloist.sh".into()
+                        });
                         self.playback.set_position(0, false);
                         cx.notify();
                         return;

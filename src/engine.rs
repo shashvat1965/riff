@@ -380,6 +380,11 @@ fn uri_of(v: &Value) -> Option<String> {
 /// Map one Soloist WebSocket event onto librespot-style player events.
 fn translate(v: &Value, st: &Mutex<SolState>, tx: &UnboundedSender<PlayerEvent>, cmd: &UnboundedSender<Value>) {
     let ty = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    if log::log_enabled!(log::Level::Debug) && ty != "position_sync" {
+        let mut raw = v.to_string();
+        raw.truncate(300);
+        log::debug!("soloist event: {raw}");
+    }
     let mut s = st.lock();
     let id = |u: &str| SpotifyUri::from_uri(u).ok();
     let emit = |ev: PlayerEvent| {

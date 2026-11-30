@@ -2,6 +2,9 @@
 name = "riff"
 version = "0.1.0"
 edition = "2024"
+description = "A fast, native Spotify client for macOS, built with GPUI"
+license = "MIT"
+repository = "https://github.com/shashvat1965/riff"
 
 [dependencies]
 core-graphics = "0.24"

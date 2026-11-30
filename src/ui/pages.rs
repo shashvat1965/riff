@@ -314,8 +314,14 @@ impl Root {
                 div()
                     .flex()
                     .gap_2()
-                    .child(chip("home-chip-all", "All", true))
-                    .child(chip("home-chip-music", "Music", false)),
+                    .child(chip("home-chip-all", "All", !self.home_music).on_click(cx.listener(|this, _, _, cx| {
+                        this.home_music = false;
+                        cx.notify();
+                    })))
+                    .child(chip("home-chip-music", "Music", self.home_music).on_click(cx.listener(|this, _, _, cx| {
+                        this.home_music = !this.home_music;
+                        cx.notify();
+                    }))),
             )
             .child(
                 div()
@@ -326,7 +332,12 @@ impl Root {
                     .child(div().flex().flex_col().gap_2().children(shortcut_rows)),
             );
 
+        let music_only = self.home_music;
         for (sec_ix, (key, title, tiles)) in sections.into_iter().enumerate() {
+            // "Music" narrows Home to artists and albums.
+            if music_only && key == "playlists" {
+                continue;
+            }
             if tiles.is_empty() {
                 continue;
             }
