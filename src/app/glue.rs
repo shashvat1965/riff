@@ -140,7 +140,11 @@ impl Root {
 
     fn restore_state(&mut self) {
         // Headless shot runs start empty unless RIFF_PLAY asks for playback.
-        if std::env::var_os("RIFF_SHOT").is_some() && crate::shot_play_uri().is_none() {
+        // RIFF_RESTORE=1 restores anyway (saving stays off in shot runs).
+        if std::env::var_os("RIFF_SHOT").is_some()
+            && crate::shot_play_uri().is_none()
+            && std::env::var_os("RIFF_RESTORE").is_none()
+        {
             return;
         }
         let Some(s) = persist::load() else { return };

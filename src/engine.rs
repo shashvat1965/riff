@@ -301,7 +301,7 @@ impl SoloistBackend {
         let (tx, rx) = mpsc::unbounded_channel::<PlayerEvent>();
         let st = state.clone();
         let cmd = sol.sender();
-        tokio::spawn(async move {
+        crate::rt::runtime().spawn(async move {
             for v in early {
                 translate(&v, &st, &tx, &cmd);
             }
@@ -338,7 +338,7 @@ impl SoloistBackend {
         if position_ms > 1000 {
             // Seeking before the track has loaded is ignored; give it a moment.
             let tx = self.sol.sender();
-            tokio::spawn(async move {
+            crate::rt::runtime().spawn(async move {
                 tokio::time::sleep(Duration::from_millis(700)).await;
                 let _ = tx.send(serde_json::json!({ "type": "command", "command": "seek", "position_ms": position_ms }));
             });

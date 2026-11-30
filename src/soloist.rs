@@ -241,7 +241,7 @@ impl Soloist {
         let (evt_tx, evt_rx) = mpsc::unbounded_channel::<RawEvent>();
 
         // Writer task: serialize outgoing commands.
-        tokio::spawn(async move {
+        crate::rt::runtime().spawn(async move {
             while let Some(v) = cmd_rx.recv().await {
                 let text = v.to_string();
                 if write.send(Message::Text(text.into())).await.is_err() {
@@ -250,7 +250,7 @@ impl Soloist {
             }
         });
         // Reader task: parse incoming frames and forward JSON objects.
-        tokio::spawn(async move {
+        crate::rt::runtime().spawn(async move {
             while let Some(msg) = read.next().await {
                 match msg {
                     Ok(Message::Text(t)) => {
@@ -355,7 +355,7 @@ where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
     let Some(stream) = stream else { return };
-    tokio::spawn(async move {
+    crate::rt::runtime().spawn(async move {
         let mut lines = BufReader::new(stream).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             log::info!("[{tag}] {line}");
