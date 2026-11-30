@@ -233,7 +233,7 @@ pub async fn login(http: &reqwest::Client, client_id: &str, scopes: &[&str]) -> 
     open::that_in_background(url.as_str());
     log::info!("waiting for Spotify login in the browser");
 
-    let code = tokio::task::spawn_blocking(move || wait_for_code(listener))
+    let code = tokio::task::spawn_blocking(move || wait_for_code(listener, step))
         .await??;
 
     let resp: TokenResponse = http
@@ -257,7 +257,7 @@ pub async fn login(http: &reqwest::Client, client_id: &str, scopes: &[&str]) -> 
 
 /// Accept connections until one carries `?code=` (browsers also prefetch
 /// /favicon.ico, which must be ignored).
-fn wait_for_code(listener: TcpListener) -> Result<String> {
+fn wait_for_code(listener: TcpListener, step: &'static str) -> Result<String> {
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
         let mut line = String::new();
@@ -269,15 +269,11 @@ fn wait_for_code(listener: TcpListener) -> Result<String> {
             continue;
         };
         if let Some((_, err)) = url.query_pairs().find(|(k, _)| k == "error") {
-            respond(&mut stream, "200 OK", "Login was cancelled. You can close this tab.");
+            respond(&mut stream, "200 OK", &callback_page(step, false));
             bail!("login refused: {err}");
         }
         if let Some((_, code)) = url.query_pairs().find(|(k, _)| k == "code") {
-            respond(
-                &mut stream,
-                "200 OK",
-                "<html><body style=\"background:#121212;color:#fff;font-family:-apple-system;display:flex;align-items:center;justify-content:center;height:100vh\"><h2>Riff is connected. You can close this tab.</h2></body></html>",
-            );
+            respond(&mut stream, "200 OK", &callback_page(step, true));
             return Ok(code.into_owned());
         }
         respond(&mut stream, "404 Not Found", "");
@@ -288,15 +284,98 @@ fn wait_for_code(listener: TcpListener) -> Result<String> {
 fn respond(stream: &mut std::net::TcpStream, status: &str, body: &str) {
     let _ = stream.write_all(
         format!(
-            "HTTP/1.1 {status}\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            "HTTP/1.1 {status}\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
             body.len()
         )
         .as_bytes(),
     );
 }
 
+/// The page the browser lands on after approving (or declining) access.
+fn callback_page(step: &str, ok: bool) -> String {
+    let first = step == "library";
+    let (title, body) = match (ok, first) {
+        (true, true) => (
+            "Library connected",
+            "Riff can now see your playlists, albums and search. One more approval for playback will open next.",
+        ),
+        (true, false) => (
+            "You're all set",
+            "Riff can now play music on this Mac. Close this tab and head back to Riff.",
+        ),
+        (false, _) => (
+            "Login cancelled",
+            "Riff didn't get access. Go back to Riff and press \u{201c}Open login page again\u{201d} to retry.",
+        ),
+    };
+    let accent = if ok { "#1ed760" } else { "#f15e6c" };
+    let glyph = if ok {
+        r##"<path d="M7 12.5l3.2 3.2L17 9" fill="none" stroke="#000" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>"##
+    } else {
+        r##"<path d="M8.5 8.5l7 7M15.5 8.5l-7 7" fill="none" stroke="#000" stroke-width="2.4" stroke-linecap="round"/>"##
+    };
+    let dot = |done: bool, current: bool| {
+        let bg = if done { accent } else if current { "#fff" } else { "#3e3e3e" };
+        format!(r##"<span style="width:{w}px;height:6px;border-radius:3px;background:{bg}"></span>"##, w = if current { 22 } else { 6 })
+    };
+    let dots = if first {
+        dot(ok, false) + &dot(false, ok)
+    } else {
+        dot(true, false) + &dot(ok, false)
+    };
+    let close_hint = if ok && !first { "This tab will close itself in a moment." } else { "You can close this tab." };
+    format!(
+        r##"<!doctype html><html><head><meta charset="utf-8"><title>Riff · {title}</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+*{{box-sizing:border-box;margin:0}}
+html,body{{height:100%}}
+body{{background:#000;color:#fff;font:16px/1.5 -apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",Arial,sans-serif;
+display:flex;align-items:center;justify-content:center;-webkit-font-smoothing:antialiased;
+background-image:radial-gradient(60% 50% at 50% 0%,{accent}26 0%,transparent 70%)}}
+.card{{width:min(420px,calc(100vw - 32px));background:#121212;border-radius:16px;padding:44px 36px 32px;text-align:center;
+box-shadow:0 24px 64px rgba(0,0,0,.6),inset 0 1px 0 rgba(255,255,255,.04);animation:in .5s cubic-bezier(.2,.8,.2,1)}}
+.badge{{width:72px;height:72px;margin:0 auto 24px;border-radius:50%;background:{accent};display:flex;align-items:center;justify-content:center;
+box-shadow:0 8px 28px {accent}55;animation:pop .45s .1s cubic-bezier(.3,1.6,.5,1) both}}
+.badge svg{{width:40px;height:40px}}
+.brand{{font-size:12px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;color:#b3b3b3;margin-bottom:8px}}
+h1{{font-size:28px;font-weight:800;letter-spacing:-.02em;margin-bottom:10px}}
+p{{color:#b3b3b3;font-size:15px}}
+.steps{{display:flex;gap:6px;justify-content:center;margin:28px 0 14px}}
+.hint{{font-size:12px;color:#727272}}
+@keyframes in{{from{{opacity:0;transform:translateY(12px)}}to{{opacity:1;transform:none}}}}
+@keyframes pop{{from{{transform:scale(.4);opacity:0}}to{{transform:scale(1);opacity:1}}}}
+</style></head><body>
+<div class="card">
+<div class="badge"><svg viewBox="0 0 24 24">{glyph}</svg></div>
+<div class="brand">Riff</div>
+<h1>{title}</h1>
+<p>{body}</p>
+<div class="steps">{dots}</div>
+<div class="hint">{close_hint}</div>
+</div>
+{script}
+</body></html>"##,
+        script = if ok && !first { "<script>setTimeout(()=>window.close(),2500)</script>" } else { "" },
+    )
+}
+
 fn random_url_safe(n: usize) -> String {
     let mut bytes = vec![0u8; n];
     rand::fill(bytes.as_mut_slice());
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn callback_pages_render() {
+        for (step, ok) in [("library", true), ("playback", true), ("library", false)] {
+            let html = super::callback_page(step, ok);
+            assert!(html.starts_with("<!doctype html>"));
+            if let Ok(dir) = std::env::var("RIFF_DUMP_DIR") {
+                std::fs::write(format!("{dir}/callback-{step}-{ok}.html"), html).unwrap();
+            }
+        }
+    }
 }
