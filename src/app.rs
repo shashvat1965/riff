@@ -341,6 +341,8 @@ pub enum Drag {
 }
 
 pub struct Root {
+    /// Artist id -> whether the user follows them (None while loading).
+    pub following: HashMap<String, Option<bool>>,
     /// Home filter chip: false = All, true = Music.
     pub home_music: bool,
     /// (authorize URL, which login) while a browser login is pending.
@@ -398,6 +400,7 @@ impl Root {
         window.focus(&root_focus);
 
         let mut this = Self {
+            following: HashMap::new(),
             home_music: false,
             login_prompt: None,
             api,
@@ -1533,6 +1536,52 @@ impl Root {
             _ => return,
         }
         cx.notify();
+    }
+
+    /// Follow state for an artist; fetched on first use.
+    pub fn artist_following(&mut self, artist_id: &str, cx: &mut Context<Self>) -> Option<bool> {
+        if let Some(v) = self.following.get(artist_id) {
+            return *v;
+        }
+        self.following.insert(artist_id.to_string(), None);
+        let api = self.api.clone();
+        let id = artist_id.to_string();
+        cx.spawn(async move |this, cx| {
+            let id2 = id.clone();
+            let res = rt::run(async move { api.is_following_artist(&id2).await }).await;
+            this.update(cx, |this, cx| {
+                match res {
+                    Ok(f) => {
+                        this.following.insert(id, Some(f));
+                    }
+                    Err(e) => log::warn!("follow state: {e:#}"),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        None
+    }
+
+    pub fn toggle_follow(&mut self, artist_id: String, cx: &mut Context<Self>) {
+        let Some(Some(now)) = self.following.get(&artist_id).copied() else { return };
+        let follow = !now;
+        self.following.insert(artist_id.clone(), Some(follow));
+        cx.notify();
+        let api = self.api.clone();
+        cx.spawn(async move |this, cx| {
+            let id = artist_id.clone();
+            if let Err(e) = rt::run(async move { api.set_following_artist(&id, follow).await }).await {
+                log::warn!("follow artist: {e:#}");
+                this.update(cx, |this, cx| {
+                    this.following.insert(artist_id, Some(now));
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
     }
 
     pub fn is_liked(&self, track: &Track) -> bool {

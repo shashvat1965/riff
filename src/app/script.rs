@@ -13,6 +13,7 @@
 //!   wait MS
 //!   shot NAME           screenshot to <dir>/NAME.png
 //!   state               log the playback state (control-socket JSON)
+//!   route ROUTE         navigate: home | liked | search | playlist:ID | album:ID | artist:ID
 //!   # comment
 
 use std::path::PathBuf;
@@ -127,6 +128,26 @@ pub async fn run(this: WeakEntity<Root>, cx: &mut AsyncWindowContext, script: Pa
                     }
                 });
                 cx.background_executor().timer(Duration::from_millis(60)).await;
+            }
+            "route" if !a.is_empty() => {
+                // Navigate directly: home | liked | search | playlist:ID | album:ID | artist:ID
+                let r = a[0].to_string();
+                let _ = this.update_in(cx, |root, window, cx| {
+                    let target = match r.split_once(':') {
+                        Some(("playlist", id)) => Some(super::Route::Playlist(id.into())),
+                        Some(("album", id)) => Some(super::Route::Album(id.into())),
+                        Some(("artist", id)) => Some(super::Route::Artist(id.into())),
+                        None if r == "liked" => Some(super::Route::Liked),
+                        None if r == "search" => Some(super::Route::Search),
+                        None if r == "home" => Some(super::Route::Home),
+                        _ => None,
+                    };
+                    match target {
+                        Some(t) => root.navigate(t, window, cx),
+                        None => log::warn!("script: bad route {r}"),
+                    }
+                });
+                cx.background_executor().timer(Duration::from_millis(100)).await;
             }
             "wait" => {
                 let ms = a.first().and_then(|v| v.parse().ok()).unwrap_or(500);

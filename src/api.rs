@@ -627,6 +627,17 @@ impl Api {
         Ok(())
     }
 
+    pub async fn is_following_artist(&self, artist_id: &str) -> Result<bool> {
+        let v: Vec<bool> = self.get(&format!("me/following/contains?type=artist&ids={artist_id}")).await?;
+        Ok(v.first().copied().unwrap_or(false))
+    }
+
+    pub async fn set_following_artist(&self, artist_id: &str, follow: bool) -> Result<()> {
+        let method = if follow { reqwest::Method::PUT } else { reqwest::Method::DELETE };
+        self.send(method, &format!("me/following?type=artist&ids={artist_id}")).await?;
+        Ok(())
+    }
+
     pub async fn image_bytes(&self, url: &str) -> Result<Vec<u8>> {
         Ok(self.http.get(url).send().await?.error_for_status()?.bytes().await?.to_vec())
     }

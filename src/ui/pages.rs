@@ -1235,7 +1235,9 @@ impl Root {
                         icon_button("artist-shuffle", "shuffle", px(28.), self.playback.shuffle)
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_shuffle(cx))),
                     )
-                    .child(
+                    .child({
+                        let following = self.artist_following(id, cx);
+                        let fid = id.to_string();
                         div()
                             .id("artist-follow")
                             .px_4()
@@ -1246,8 +1248,10 @@ impl Root {
                             .hover(|s| s.border_color(theme::text()))
                             .cursor_pointer()
                             .font_weight(FontWeight::BOLD)
-                            .child("Following"),
-                    ),
+                            .when(following.is_none(), |d| d.opacity(0.))
+                            .child(if following == Some(true) { "Following" } else { "Follow" })
+                            .on_click(cx.listener(move |this, _, _, cx| this.toggle_follow(fid.clone(), cx)))
+                    }),
             )
             .child(div().px_6().pb_2().text_2xl().font_weight(FontWeight::BOLD).child("Popular"))
             .child(popular)
