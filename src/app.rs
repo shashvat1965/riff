@@ -2,7 +2,7 @@
 //! Rendering lives in `ui/`.
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -176,7 +176,25 @@ pub enum Repeat {
     Track,
 }
 
+/// Outcome of `Playback::advance`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Advance {
+    /// A new current track was selected; load and play it.
+    Play,
+    /// Wrapped to the first track by a manual skip; load it paused.
+    Paused,
+    /// End of the context on auto-advance: stop.
+    Stop,
+    /// Nothing to advance to.
+    Nothing,
+}
+
 pub struct Playback {
+    /// "Next up": tracks added by the user, played before the rest of the context.
+    pub user_queue: VecDeque<Track>,
+    /// Set while a user-queue track is playing; `pos` keeps pointing at the last
+    /// context track so the context resumes right after it.
+    pub from_queue: Option<Track>,
     pub queue: Vec<Track>,
     pub order: Vec<usize>,
     pub pos: Option<usize>,
@@ -191,10 +209,33 @@ pub struct Playback {
 }
 
 impl Playback {
-    pub fn current(&self) -> Option<&Track> {
+    pub fn new() -> Self {
+        Self {
+            user_queue: VecDeque::new(),
+            from_queue: None,
+            queue: Vec::new(),
+            order: Vec::new(),
+            pos: None,
+            context: None,
+            shuffle: false,
+            repeat: Repeat::Off,
+            playing: false,
+            position_ms: 0,
+            anchor: None,
+            volume: 0.7,
+            muted_from: None,
+        }
+    }
+    fn context_track(&self) -> Option<&Track> {
         self.pos.and_then(|p| self.order.get(p)).and_then(|&i| self.queue.get(i))
     }
+    pub fn current(&self) -> Option<&Track> {
+        self.from_queue.as_ref().or_else(|| self.context_track())
+    }
     pub fn next_track(&self) -> Option<&Track> {
+        if let Some(t) = self.user_queue.front() {
+            return Some(t);
+        }
         let p = self.pos?;
         let n = if p + 1 < self.order.len() {
             p + 1
@@ -204,6 +245,67 @@ impl Playback {
             return None;
         };
         self.queue.get(self.order[n])
+    }
+    /// Move to the next track: the user queue first, then the context.
+    pub fn advance(&mut self, auto: bool) -> Advance {
+        if let Some(t) = self.user_queue.pop_front() {
+            self.from_queue = Some(t);
+            return Advance::Play;
+        }
+        let Some(p) = self.pos else { return Advance::Nothing };
+        if p + 1 < self.order.len() {
+            self.pos = Some(p + 1);
+        } else if self.repeat == Repeat::Context {
+            self.pos = Some(0);
+        } else if auto {
+            return Advance::Stop;
+        } else {
+            self.pos = Some(0);
+            self.from_queue = None;
+            return Advance::Paused;
+        }
+        self.from_queue = None;
+        Advance::Play
+    }
+    /// Step back: from a user-queue track this returns to the context track
+    /// before it. Returns false when already at the start.
+    pub fn retreat(&mut self) -> bool {
+        if self.from_queue.take().is_some() {
+            return self.pos.is_some();
+        }
+        match self.pos {
+            Some(p) if p > 0 => {
+                self.pos = Some(p - 1);
+                true
+            }
+            _ => false,
+        }
+    }
+    /// Upcoming context tracks in play order, with their `order` index.
+    pub fn upcoming(&self, limit: usize) -> Vec<(usize, &Track)> {
+        let Some(p) = self.pos else { return Vec::new() };
+        (p + 1..self.order.len())
+            .take(limit)
+            .filter_map(|k| self.queue.get(self.order[k]).map(|t| (k, t)))
+            .collect()
+    }
+    /// Jump to the `i`th user-queue entry, dropping the ones before it.
+    pub fn jump_user_queue(&mut self, i: usize) -> bool {
+        if i >= self.user_queue.len() {
+            return false;
+        }
+        self.user_queue.drain(..i);
+        self.from_queue = self.user_queue.pop_front();
+        true
+    }
+    /// Jump to the context track at play-order index `k`.
+    pub fn jump_order(&mut self, k: usize) -> bool {
+        if k >= self.order.len() {
+            return false;
+        }
+        self.pos = Some(k);
+        self.from_queue = None;
+        true
     }
     pub fn position_ms(&self) -> u64 {
         let base = self.position_ms
@@ -257,6 +359,9 @@ pub struct Root {
     pub root_focus: FocusHandle,
     pub playback: Playback,
     pub right_panel: bool,
+    /// Right panel shows the Queue instead of Now playing.
+    pub queue_view: bool,
+    pub menu: Option<crate::ui::menu::ContextMenu>,
     pub drag: Option<Drag>,
     pub seek_preview: Option<f32>,
     pub seek_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -293,19 +398,9 @@ impl Root {
             search_seq: 0,
             search_focus: cx.focus_handle(),
             root_focus,
-            playback: Playback {
-                queue: Vec::new(),
-                order: Vec::new(),
-                pos: None,
-                context: None,
-                shuffle: false,
-                repeat: Repeat::Off,
-                playing: false,
-                position_ms: 0,
-                anchor: None,
-                volume: 0.7,
-                muted_from: None,
-            },
+            playback: Playback::new(),
+            queue_view: false,
+            menu: None,
             right_panel: true,
             drag: None,
             seek_preview: None,
@@ -819,6 +914,7 @@ impl Root {
         }
         let pb = &mut self.playback;
         pb.queue = tracks;
+        pb.from_queue = None;
         pb.context = context;
         pb.order = (0..pb.queue.len()).collect();
         if pb.shuffle {
@@ -857,36 +953,57 @@ impl Root {
     }
 
     pub fn next(&mut self, auto: bool, cx: &mut Context<Self>) {
-        let Some(p) = self.playback.pos else { return };
-        if auto && self.playback.repeat == Repeat::Track {
+        if auto && self.playback.repeat == Repeat::Track && self.playback.current().is_some() {
             self.load_current(true, cx);
             return;
         }
-        if p + 1 < self.playback.order.len() {
-            self.playback.pos = Some(p + 1);
-            self.load_current(true, cx);
-        } else if self.playback.repeat == Repeat::Context {
-            self.playback.pos = Some(0);
-            self.load_current(true, cx);
-        } else if auto {
-            // End of the list: stop.
-            self.playback.set_position(0, false);
-            cx.notify();
-        } else {
-            // Manual skip past the end wraps to the first track, paused.
-            self.playback.pos = Some(0);
-            self.load_current(false, cx);
+        match self.playback.advance(auto) {
+            Advance::Play => self.load_current(true, cx),
+            Advance::Paused => self.load_current(false, cx),
+            Advance::Stop => {
+                self.playback.set_position(0, false);
+                cx.notify();
+            }
+            Advance::Nothing => {}
         }
     }
 
     pub fn previous(&mut self, cx: &mut Context<Self>) {
-        let Some(p) = self.playback.pos else { return };
-        if self.playback.position_ms() > 3000 || p == 0 {
+        if self.playback.current().is_none() {
+            return;
+        }
+        if self.playback.position_ms() > 3000 || !self.playback.retreat() {
             self.seek_ms(0, cx);
             return;
         }
-        self.playback.pos = Some(p - 1);
         self.load_current(true, cx);
+    }
+
+    // ---------------------------------------------------------- user queue
+
+    pub fn add_to_queue(&mut self, track: Track, cx: &mut Context<Self>) {
+        self.playback.user_queue.push_back(track);
+        if self.playback.current().is_none() {
+            self.next(false, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn clear_user_queue(&mut self, cx: &mut Context<Self>) {
+        self.playback.user_queue.clear();
+        cx.notify();
+    }
+
+    pub fn jump_user_queue(&mut self, i: usize, cx: &mut Context<Self>) {
+        if self.playback.jump_user_queue(i) {
+            self.load_current(true, cx);
+        }
+    }
+
+    pub fn jump_order(&mut self, k: usize, cx: &mut Context<Self>) {
+        if self.playback.jump_order(k) {
+            self.load_current(true, cx);
+        }
     }
 
     pub fn seek_ms(&mut self, ms: u64, cx: &mut Context<Self>) {
@@ -1189,5 +1306,104 @@ mod tests {
         assert_eq!(fmt_copyright("C", "(C) 2023 Some Label"), "© 2023 Some Label");
         assert_eq!(fmt_copyright("P", "(P) 2023 Some Label"), "℗ 2023 Some Label");
         assert_eq!(fmt_copyright("P", "2020 X"), "℗ 2020 X");
+    }
+
+    fn t(n: &str) -> Track {
+        Track {
+            id: Some(n.into()),
+            uri: format!("spotify:track:{n}"),
+            name: n.into(),
+            duration_ms: 1000,
+            artists: Vec::new(),
+            album: None,
+            explicit: false,
+            added_at: None,
+        }
+    }
+
+    fn pb(names: &[&str], pos: usize) -> Playback {
+        let mut p = Playback::new();
+        p.queue = names.iter().map(|n| t(n)).collect();
+        p.order = (0..names.len()).collect();
+        p.pos = Some(pos);
+        p
+    }
+
+    fn cur(p: &Playback) -> String {
+        p.current().unwrap().name.clone()
+    }
+
+    #[test]
+    fn user_queue_plays_before_context_then_resumes() {
+        let mut p = pb(&["a", "b", "c"], 0);
+        p.user_queue.push_back(t("q1"));
+        p.user_queue.push_back(t("q2"));
+        assert_eq!(p.next_track().unwrap().name, "q1");
+        assert_eq!(p.advance(false), Advance::Play);
+        assert_eq!(cur(&p), "q1");
+        assert_eq!(p.advance(true), Advance::Play);
+        assert_eq!(cur(&p), "q2");
+        assert_eq!(p.next_track().unwrap().name, "b");
+        assert_eq!(p.advance(true), Advance::Play);
+        assert_eq!(cur(&p), "b");
+        assert!(p.from_queue.is_none());
+    }
+
+    #[test]
+    fn previous_from_queue_returns_to_context_track() {
+        let mut p = pb(&["a", "b"], 0);
+        p.user_queue.push_back(t("q"));
+        p.advance(false);
+        assert!(p.retreat());
+        assert_eq!(cur(&p), "a");
+        assert!(!p.retreat());
+    }
+
+    #[test]
+    fn end_of_context_behaviour() {
+        let mut p = pb(&["a", "b"], 1);
+        assert_eq!(p.advance(true), Advance::Stop);
+        assert_eq!(cur(&p), "b");
+        assert_eq!(p.advance(false), Advance::Paused);
+        assert_eq!(cur(&p), "a");
+        p.pos = Some(1);
+        p.repeat = Repeat::Context;
+        assert_eq!(p.next_track().unwrap().name, "a");
+        assert_eq!(p.advance(true), Advance::Play);
+        assert_eq!(cur(&p), "a");
+    }
+
+    #[test]
+    fn queue_only_without_context() {
+        let mut p = Playback::new();
+        assert_eq!(p.advance(false), Advance::Nothing);
+        p.user_queue.push_back(t("q"));
+        assert_eq!(p.advance(false), Advance::Play);
+        assert_eq!(cur(&p), "q");
+        assert_eq!(p.advance(true), Advance::Nothing);
+    }
+
+    #[test]
+    fn upcoming_follows_shuffled_order() {
+        let mut p = pb(&["a", "b", "c", "d"], 0);
+        p.order = vec![2, 0, 3, 1];
+        let up: Vec<_> = p.upcoming(2).iter().map(|(_, t)| t.name.clone()).collect();
+        assert_eq!(up, ["a", "d"]);
+        assert_eq!(p.next_track().unwrap().name, "a");
+        assert_eq!(p.upcoming(50)[0].0, 1);
+    }
+
+    #[test]
+    fn jumps() {
+        let mut p = pb(&["a", "b", "c"], 0);
+        for n in ["q1", "q2", "q3"] {
+            p.user_queue.push_back(t(n));
+        }
+        assert!(p.jump_user_queue(1));
+        assert_eq!(cur(&p), "q2");
+        assert_eq!(p.user_queue.len(), 1);
+        assert!(p.jump_order(2));
+        assert_eq!(cur(&p), "c");
+        assert!(!p.jump_order(9));
     }
 }

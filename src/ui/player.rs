@@ -145,12 +145,19 @@ impl Root {
             .justify_end()
             .gap_2()
             .child(
-                icon_button("bar-np", "now_playing", px(16.), self.right_panel).on_click(cx.listener(|this, _, _, cx| {
-                    this.right_panel = !this.right_panel;
+                icon_button("bar-np", "now_playing", px(16.), self.right_panel && !self.queue_view).on_click(cx.listener(|this, _, _, cx| {
+                    this.right_panel = !(this.right_panel && !this.queue_view);
+                    this.queue_view = false;
                     cx.notify();
                 })),
             )
-            .child(icon_button("bar-queue", "queue", px(16.), false))
+            .child(
+                icon_button("bar-queue", "queue", px(16.), self.right_panel && self.queue_view).on_click(cx.listener(|this, _, _, cx| {
+                    this.right_panel = !(this.right_panel && this.queue_view);
+                    this.queue_view = true;
+                    cx.notify();
+                })),
+            )
             .child(icon_button("bar-devices", "devices", px(16.), false))
             .child(icon_button("bar-vol", vol_icon, px(16.), false).on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx))))
             .child(

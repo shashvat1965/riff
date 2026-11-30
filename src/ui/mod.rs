@@ -2,8 +2,10 @@
 //! top bar, library sidebar | main view | now-playing panel, player bar.
 
 mod library;
+pub mod menu;
 mod pages;
 mod player;
+mod queue;
 mod skeleton;
 
 use std::sync::Arc;
@@ -325,6 +327,7 @@ impl Root {
     fn on_root_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
         match (ks.key.as_str(), ks.modifiers.platform) {
+            ("escape", _) => self.close_menu(cx),
             ("space", false) => self.toggle_play(cx),
             ("right", true) => self.next(false, cx),
             ("left", true) => self.previous(cx),
@@ -404,7 +407,14 @@ impl Render for Root {
         let top = self.render_top_bar(window, cx).into_any_element();
         let library = self.render_library(cx).into_any_element();
         let main = self.render_main(window, cx);
-        let right = self.right_panel.then(|| self.render_now_playing_panel(cx).into_any_element());
+        let right = self.right_panel.then(|| {
+            if self.queue_view {
+                self.render_queue_panel(cx).into_any_element()
+            } else {
+                self.render_now_playing_panel(cx).into_any_element()
+            }
+        });
+        let menu = self.render_menu(cx);
         let bar = self.render_player_bar(cx).into_any_element();
 
         div()
@@ -446,5 +456,6 @@ impl Render for Root {
                     .children(right),
             )
             .child(bar)
+            .children(menu)
     }
 }
