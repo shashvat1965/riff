@@ -19,7 +19,14 @@ use sha2::{Digest, Sha256};
 
 pub const STREAM_CLIENT_ID: &str = "65b708073fc0480ea92a077233ca87bd";
 pub const WEB_CLIENT_ID: &str = "d420a117a32841c2b3474932e49fb54b";
-const REDIRECT_URI: &str = "http://127.0.0.1:8989/login";
+/// Each client id only accepts the redirect URI it was registered with.
+fn redirect_uri(client_id: &str) -> &'static str {
+    if client_id == WEB_CLIENT_ID {
+        "http://127.0.0.1:8989/ncspot_login"
+    } else {
+        "http://127.0.0.1:8989/login"
+    }
+}
 const AUTHORIZE_URL: &str = "https://accounts.spotify.com/authorize";
 const TOKEN_URL: &str = "https://accounts.spotify.com/api/token";
 
@@ -209,7 +216,7 @@ pub async fn login(http: &reqwest::Client, client_id: &str, scopes: &[&str]) -> 
         &[
             ("response_type", "code"),
             ("client_id", client_id),
-            ("redirect_uri", REDIRECT_URI),
+            ("redirect_uri", redirect_uri(client_id)),
             ("scope", scope.as_str()),
             ("code_challenge_method", "S256"),
             ("code_challenge", challenge.as_str()),
@@ -234,7 +241,7 @@ pub async fn login(http: &reqwest::Client, client_id: &str, scopes: &[&str]) -> 
         .form(&[
             ("grant_type", "authorization_code"),
             ("code", code.as_str()),
-            ("redirect_uri", REDIRECT_URI),
+            ("redirect_uri", redirect_uri(client_id)),
             ("client_id", client_id),
             ("code_verifier", verifier.as_str()),
         ])
