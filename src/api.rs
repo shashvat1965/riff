@@ -255,6 +255,9 @@ pub struct Api {
     /// With your own client ID: the shared ID's saved login, used only where a
     /// Development-mode app is refused (tracks of playlists you don't own).
     shared: Option<Arc<TokenStore>>,
+    /// Spotify can block a client ID for hours (429 with a long Retry-After).
+    /// Until then every request goes through `shared` instead.
+    own_blocked_until: Arc<parking_lot::Mutex<Option<std::time::Instant>>>,
     /// True while a client ID of your own (Development mode) is in use.
     own_id: bool,
 }
@@ -276,6 +279,7 @@ impl Api {
             pause_until: Arc::new(parking_lot::Mutex::new(None)),
             shared,
             own_id: web_client_id() != WEB_CLIENT_ID,
+            own_blocked_until: Arc::new(parking_lot::Mutex::new(None)),
         }
     }
 
@@ -317,7 +321,14 @@ impl Api {
             if let Some(w) = wait.filter(|w| !w.is_zero()) {
                 tokio::time::sleep(w).await;
             }
-            let token = self.tokens.access_token().await?;
+            let blocked = self
+                .own_blocked_until
+                .lock()
+                .is_some_and(|t| t > std::time::Instant::now());
+            let token = match (&self.shared, blocked) {
+                (Some(shared), true) => shared.access_token().await?,
+                _ => self.tokens.access_token().await?,
+            };
             let req = self.http.request(method.clone(), &url).bearer_auth(token);
             let req = match body {
                 Some(b) => req.json(b),
@@ -335,8 +346,16 @@ impl Api {
                         .get("retry-after")
                         .and_then(|v| v.to_str().ok())
                         .and_then(|v| v.parse::<u64>().ok())
-                        .unwrap_or(2)
-                        .min(10);
+                        .unwrap_or(2);
+                    // A long block on our own ID: switch to the shared login
+                    // until it ends instead of waiting (it can last a day).
+                    if wait > 60 && self.shared.is_some() && !blocked {
+                        log::warn!("own client ID blocked by Spotify for {wait}s; using the shared ID until then");
+                        *self.own_blocked_until.lock() =
+                            Some(std::time::Instant::now() + Duration::from_secs(wait));
+                        continue;
+                    }
+                    let wait = wait.min(10);
                     throttled += 1;
                     let until = std::time::Instant::now() + Duration::from_secs(wait);
                     let mut gate = self.pause_until.lock();
