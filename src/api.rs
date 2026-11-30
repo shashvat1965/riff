@@ -100,6 +100,9 @@ pub struct Playlist {
     pub items: Option<Count>,
     #[serde(default)]
     pub followers: Option<Count>,
+    /// Changes whenever the track list does: validates the on-disk page cache.
+    #[serde(default)]
+    pub snapshot_id: Option<String>,
 }
 
 impl Playlist {
@@ -213,6 +216,9 @@ pub fn pick_image(images: &[Image], min_width: u32) -> Option<String> {
 pub struct Api {
     http: reqwest::Client,
     tokens: Arc<TokenStore>,
+    /// Set after a 429: every request waits until then, so paged fetches
+    /// back off together instead of each retrying on its own.
+    pause_until: Arc<parking_lot::Mutex<Option<std::time::Instant>>>,
 }
 
 impl Api {
@@ -222,7 +228,7 @@ impl Api {
             .build()
             .expect("http client");
         let tokens = Arc::new(TokenStore::new(WEB_CLIENT_ID, WEB_SCOPES, http.clone()));
-        Self { http, tokens }
+        Self { http, tokens, pause_until: Arc::new(parking_lot::Mutex::new(None)) }
     }
 
     pub fn http(&self) -> &reqwest::Client {
@@ -235,7 +241,16 @@ impl Api {
 
     async fn send(&self, method: reqwest::Method, url: &str) -> Result<reqwest::Response> {
         let url = if url.starts_with("http") { url.to_string() } else { format!("{BASE}{url}") };
-        for attempt in 0..3 {
+        let mut attempt = 0;
+        let mut throttled = 0;
+        loop {
+            if attempt >= 3 || throttled >= 8 {
+                break;
+            }
+            let wait = self.pause_until.lock().map(|t| t.saturating_duration_since(std::time::Instant::now()));
+            if let Some(w) = wait.filter(|w| !w.is_zero()) {
+                tokio::time::sleep(w).await;
+            }
             let token = self.tokens.access_token().await?;
             let resp = self
                 .http
@@ -245,7 +260,10 @@ impl Api {
                 .send()
                 .await?;
             match resp.status().as_u16() {
-                401 if attempt == 0 => self.tokens.invalidate().await,
+                401 if attempt == 0 => {
+                    attempt += 1;
+                    self.tokens.invalidate().await
+                }
                 429 => {
                     let wait = resp
                         .headers()
@@ -254,7 +272,13 @@ impl Api {
                         .and_then(|v| v.parse::<u64>().ok())
                         .unwrap_or(2)
                         .min(10);
-                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                    throttled += 1;
+                    let until = std::time::Instant::now() + Duration::from_secs(wait);
+                    let mut gate = self.pause_until.lock();
+                    if gate.map_or(true, |g| g < until) {
+                        log::warn!("timing: 429 on {url}, all requests pause {wait}s");
+                        *gate = Some(until);
+                    }
                 }
                 _ => {
                     if !resp.status().is_success() {
@@ -325,7 +349,7 @@ impl Api {
             .collect();
         let pages: Vec<Result<Paging<T>>> = futures::stream::iter(urls)
             .map(|u| async move { self.get::<Paging<T>>(&u).await })
-            .buffered(6)
+            .buffered(4)
             .collect()
             .await;
         for p in pages {
@@ -369,15 +393,51 @@ impl Api {
         Ok(w.artists.items)
     }
 
+    /// Liked tracks from the disk cache only (may be stale; validated later).
+    pub async fn liked_tracks_cached() -> Option<Vec<Track>> {
+        disk_cache_read::<CachedTracks>("liked").await.map(CachedTracks::into_tracks)
+    }
+
+    /// Every liked track. With a warm disk cache this costs one request (the
+    /// first page): the cache is reused when the total and newest page match.
     pub async fn liked_tracks(&self) -> Result<Vec<Track>> {
-        let raw: Vec<Value> = self.get_all("me/tracks?limit=50", 2000).await?;
-        Ok(raw.into_iter().filter_map(parse_item).collect())
+        let cached: Option<CachedTracks> = disk_cache_read("liked").await;
+        let first: Paging<Value> = self.get("me/tracks?limit=50").await?;
+        let total = first.total.unwrap_or(0) as usize;
+        if let Some(c) = cached {
+            let fresh_head: Vec<Option<String>> = first
+                .items
+                .iter()
+                .filter_map(|v| parse_item(v.clone()))
+                .map(|t| t.id)
+                .collect();
+            let cached_head: Vec<Option<String>> = c.tracks.iter().take(fresh_head.len()).map(|t| t.id.clone()).collect();
+            if c.tracks.len() == total && fresh_head == cached_head {
+                crate::mark("liked: disk cache valid");
+                return Ok(c.into_tracks());
+            }
+        }
+        let raw: Vec<Value> = self.get_all("me/tracks?limit=50", 10_000).await?;
+        let tracks: Vec<Track> = raw.into_iter().filter_map(parse_item).collect();
+        disk_cache_write("liked", &CachedTracks::new(&tracks));
+        Ok(tracks)
     }
 
     pub async fn playlist(&self, id: &str) -> Result<(Playlist, Vec<Track>)> {
         let pl: Playlist = self
-            .get(&format!("playlists/{id}?fields=id,name,description,images,owner,followers,tracks.total"))
+            .get(&format!("playlists/{id}?fields=id,name,description,images,owner,followers,snapshot_id,tracks.total"))
             .await?;
+        let key = format!("playlist-{id}");
+        if let (Some(snap), Some(c)) = (pl.snapshot_id.as_deref(), disk_cache_read::<CachedTracks>(&key).await) {
+            if c.snapshot_id.as_deref() == Some(snap) {
+                let mut c = c;
+                if c.playlist.is_none() {
+                    c.playlist = Some(pl.clone()); // upgrade an older cache file
+                    disk_cache_write(&key, &c);
+                }
+                return Ok((pl, c.into_tracks()));
+            }
+        }
         let raw: Vec<Value> = match self
             .get_all(&format!("playlists/{id}/tracks?limit=100"), 3000)
             .await
@@ -386,10 +446,36 @@ impl Api {
             // Newer API naming.
             Err(_) => self.get_all(&format!("playlists/{id}/items?limit=100"), 3000).await?,
         };
-        Ok((pl, raw.into_iter().filter_map(parse_item).collect()))
+        let tracks: Vec<Track> = raw.into_iter().filter_map(parse_item).collect();
+        if pl.snapshot_id.is_some() {
+            let mut c = CachedTracks::new(&tracks);
+            c.snapshot_id = pl.snapshot_id.clone();
+            c.playlist = Some(pl.clone());
+            disk_cache_write(&key, &c);
+        }
+        Ok((pl, tracks))
+    }
+
+    /// A playlist page from the disk cache only (may be stale; the network
+    /// fetch that follows replaces it if the playlist changed).
+    pub async fn playlist_cached(id: &str) -> Option<(Playlist, Vec<Track>)> {
+        let c: CachedTracks = disk_cache_read(&format!("playlist-{id}")).await?;
+        let pl = c.playlist.clone()?;
+        Some((pl, c.into_tracks()))
     }
 
     pub async fn album(&self, id: &str) -> Result<(Album, Vec<Track>)> {
+        // Albums are immutable: the disk copy never goes stale.
+        let key = format!("album-{id}");
+        if let Some(c) = disk_cache_read::<CachedAlbum>(&key).await {
+            return Ok((c.album, c.tracks));
+        }
+        let (album, tracks) = self.album_fetch(id).await?;
+        disk_cache_write(&key, &CachedAlbum { album: album.clone(), tracks: tracks.clone() });
+        Ok((album, tracks))
+    }
+
+    async fn album_fetch(&self, id: &str) -> Result<(Album, Vec<Track>)> {
         #[derive(Deserialize)]
         struct Full {
             #[serde(flatten)]
@@ -524,9 +610,12 @@ impl Api {
 
 /// Playlist / library items wrap the track (`track`, or `item` in newer API
 /// responses) with `added_at`; episodes and local files are skipped.
-fn parse_item(v: Value) -> Option<Track> {
+fn parse_item(mut v: Value) -> Option<Track> {
     let added_at = v.get("added_at").and_then(|a| a.as_str()).map(str::to_string);
-    let inner = v.get("track").or_else(|| v.get("item")).cloned()?;
+    let inner = match v.get_mut("track") {
+        Some(t) if !t.is_null() => t.take(),
+        _ => v.get_mut("item")?.take(),
+    };
     if inner.get("type").and_then(|t| t.as_str()) == Some("episode") {
         return None;
     }
@@ -536,4 +625,64 @@ fn parse_item(v: Value) -> Option<Track> {
     let mut track: Track = serde_json::from_value(inner).ok()?;
     track.added_at = added_at;
     Some(track)
+}
+
+// ---- on-disk page cache (~/Library/Caches/riff/pages) ----
+
+/// `added_at` is `serde(skip)` on Track (it is not API model data), so the
+/// cache carries it alongside.
+#[derive(serde::Serialize, Deserialize)]
+struct CachedTracks {
+    tracks: Vec<Track>,
+    added: Vec<Option<String>>,
+    #[serde(default)]
+    snapshot_id: Option<String>,
+    #[serde(default)]
+    playlist: Option<Playlist>,
+}
+
+impl CachedTracks {
+    fn new(tracks: &[Track]) -> Self {
+        Self { tracks: tracks.to_vec(), added: tracks.iter().map(|t| t.added_at.clone()).collect(), snapshot_id: None, playlist: None }
+    }
+    fn into_tracks(mut self) -> Vec<Track> {
+        for (t, a) in self.tracks.iter_mut().zip(self.added) {
+            t.added_at = a;
+        }
+        self.tracks
+    }
+}
+
+#[derive(serde::Serialize, Deserialize)]
+struct CachedAlbum {
+    album: Album,
+    tracks: Vec<Track>,
+}
+
+fn disk_cache_path(key: &str) -> Option<std::path::PathBuf> {
+    let safe: String = key.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    Some(dirs::cache_dir()?.join("riff").join("pages").join(format!("{safe}.json")))
+}
+
+async fn disk_cache_read<T: DeserializeOwned + Send + 'static>(key: &str) -> Option<T> {
+    if std::env::var_os("RIFF_NO_SNAPSHOT").is_some() {
+        return None;
+    }
+    let path = disk_cache_path(key)?;
+    tokio::task::spawn_blocking(move || serde_json::from_slice(&std::fs::read(path).ok()?).ok())
+        .await
+        .ok()
+        .flatten()
+}
+
+fn disk_cache_write<T: serde::Serialize>(key: &str, value: &T) {
+    let Some(path) = disk_cache_path(key) else { return };
+    let Ok(bytes) = serde_json::to_vec(value) else { return };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(tmp, path);
+    }
 }

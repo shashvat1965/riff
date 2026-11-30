@@ -48,6 +48,24 @@ impl AssetSource for Assets {
     }
 }
 
+/// Number of Root::render calls (idle should stay flat).
+pub static RENDERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub static RENDER_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Accumulates time spent in Root::render (element-tree building only).
+pub struct RenderTimer(std::time::Instant);
+impl RenderTimer {
+    pub fn start() -> Self {
+        Self(std::time::Instant::now())
+    }
+}
+impl Drop for RenderTimer {
+    fn drop(&mut self) {
+        RENDER_NS.fetch_add(self.0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
 /// Log a startup milestone once, with ms since launch (`timing:` lines).
@@ -69,7 +87,9 @@ fn main() {
     // Start tokio before the UI so backend calls never wait on it.
     rt::runtime();
 
+    mark("main: runtime up");
     Application::new().with_assets(Assets).run(|cx: &mut App| {
+        mark("app run callback");
         ui::text_input::bind_keys(cx);
         menus::init(cx);
         let shot = shot::config();
@@ -96,10 +116,14 @@ fn main() {
                         log::error!("shot: park: {e:#}");
                     }
                 }
-                cx.new(|cx| app::Root::new(window, cx))
+                mark("window created");
+                let root = cx.new(|cx| app::Root::new(window, cx));
+                mark("Root::new done");
+                root
             },
         )
         .expect("open window");
+        mark("window opened");
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
                 cx.quit();

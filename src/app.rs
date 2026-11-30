@@ -344,6 +344,7 @@ pub struct Root {
     pub api: Api,
     pub engine: EngineState,
     pub images: Entity<Images>,
+    liked_play_pending: bool,
     pub history: Vec<Route>,
     pub hist_idx: usize,
     pub me: Option<User>,
@@ -393,6 +394,7 @@ impl Root {
             api,
             engine: EngineState::Connecting,
             images,
+            liked_play_pending: false,
             history: vec![Route::Home],
             hist_idx: 0,
             me: None,
@@ -475,6 +477,7 @@ impl Root {
                 })
                 .ok();
             } else {
+                crate::mark("login ok");
                 this.update(cx, |this, cx| this.load_initial(cx)).ok();
             }
 
@@ -509,11 +512,37 @@ impl Root {
     }
 
     fn load_initial(&mut self, cx: &mut Context<Self>) {
+        // Reserve the Liked slot so opening Liked Songs while the startup fetch
+        // is running waits for it instead of starting a second full fetch.
+        self.collections.entry("liked".into()).or_insert(Load::Loading);
+
         // 1. Instant: last session's library/home from disk (refreshed below).
-        if let Some(snap) = Snapshot::load() {
+        if std::env::var_os("RIFF_NO_SNAPSHOT").is_some() {
+            log::info!("RIFF_NO_SNAPSHOT: ignoring snapshot.json for this run");
+        } else if let Some(snap) = Snapshot::load() {
+            crate::mark("snapshot loaded");
             self.apply_snapshot(&snap);
             cx.notify();
         }
+
+        // 1b. Liked Songs straight from the disk cache (validated in step 3).
+        cx.spawn(async move |this, cx| {
+            let cached = rt::run(async { Ok(Api::liked_tracks_cached().await) }).await.ok().flatten();
+            let Some(tracks) = cached else { return };
+            this.update(cx, |this, cx| {
+                if matches!(this.collections.get("liked"), Some(Load::Loading)) {
+                    crate::mark("liked shown from disk cache");
+                    this.liked_ids = tracks.iter().filter_map(|t| t.id.clone()).collect();
+                    let c = this.make_collection(
+                        Route::Liked, "Playlist", "Liked Songs".into(), None, this.me_name(), None, tracks, true,
+                    );
+                    this.collections.insert("liked".into(), Load::Ready(c));
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
 
         // 2. Everything needed for the first screen, fetched concurrently.
         let api = self.api.clone();
@@ -521,15 +550,17 @@ impl Root {
             let fetched = rt::run({
                 let api = api.clone();
                 async move {
+                    let t0 = Instant::now();
+                    let t = |name: &'static str| move || log::info!("timing: refresh {name} +{} ms", t0.elapsed().as_millis());
                     let (me, pl, al, ar, recent, top_artists, top_tracks, liked_count) = tokio::join!(
-                        api.me(),
-                        api.my_playlists(),
-                        api.saved_albums(),
-                        api.followed_artists(),
-                        api.recently_played(),
-                        api.top_artists(),
-                        api.top_tracks(),
-                        api.liked_count(),
+                        async { let r = api.me().await; t("me")(); r },
+                        async { let r = api.my_playlists().await; t("playlists")(); r },
+                        async { let r = api.saved_albums().await; t("albums")(); r },
+                        async { let r = api.followed_artists().await; t("artists")(); r },
+                        async { let r = api.recently_played().await; t("recent")(); r },
+                        async { let r = api.top_artists().await; t("top_artists")(); r },
+                        async { let r = api.top_tracks().await; t("top_tracks")(); r },
+                        async { let r = api.liked_count().await; t("liked_count")(); r },
                     );
                     anyhow::Ok(Snapshot {
                         me: me.ok(),
@@ -547,6 +578,7 @@ impl Root {
             this.update(cx, |this, cx| {
                 match fetched {
                     Ok(snap) => {
+                        crate::mark("network refresh done");
                         this.apply_snapshot(&snap);
                         if std::env::var_os("RIFF_SHOT").is_none() {
                             std::thread::spawn(move || snap.save());
@@ -569,9 +601,14 @@ impl Root {
             })
             .await;
             if let Ok(liked) = liked {
+                crate::mark("liked tracks fetched");
                 this.update(cx, |this, cx| {
                     this.liked_ids = liked.iter().filter_map(|t| t.id.clone()).collect();
-                    if !matches!(this.collections.get("liked"), Some(Load::Ready(_))) {
+                    // Replace the cached copy only if it actually changed.
+                    let unchanged = matches!(this.collections.get("liked"), Some(Load::Ready(c))
+                        if c.tracks.len() == liked.len()
+                            && c.tracks.iter().zip(&liked).all(|(a, b)| a.id == b.id));
+                    if !unchanged {
                         let c = this.make_collection(
                             Route::Liked,
                             "Playlist",
@@ -584,7 +621,19 @@ impl Root {
                         );
                         this.collections.insert("liked".into(), Load::Ready(c));
                     }
+                    if this.liked_play_pending {
+                        this.liked_play_pending = false;
+                        this.play_route(&Route::Liked, cx);
+                    }
                     cx.notify();
+                })
+                .ok();
+            } else {
+                this.update(cx, |this, cx| {
+                    if matches!(this.collections.get("liked"), Some(Load::Loading)) {
+                        this.collections.remove("liked");
+                        cx.notify();
+                    }
                 })
                 .ok();
             }
@@ -628,7 +677,19 @@ impl Root {
                 })
                 .ok();
             }
-            cx.background_executor().timer(Duration::from_millis(shot.delay_ms)).await;
+            // Idle probe: renders during the quiet second half of the wait.
+            let half = Duration::from_millis(shot.delay_ms / 2);
+            cx.background_executor().timer(half).await;
+            let r0 = crate::RENDERS.load(std::sync::atomic::Ordering::Relaxed);
+            cx.background_executor().timer(half).await;
+            let r1 = crate::RENDERS.load(std::sync::atomic::Ordering::Relaxed);
+            let ns = crate::RENDER_NS.load(std::sync::atomic::Ordering::Relaxed);
+            log::info!(
+                "timing: renders total {r1} (avg {:.2} ms in render()), in last {} ms: {}",
+                ns as f64 / 1e6 / r1.max(1) as f64,
+                half.as_millis(),
+                r1 - r0
+            );
             this.update_in(cx, |_, window, cx| {
                 match crate::shot::capture(window, &shot.path) {
                     Ok(()) => log::info!("shot: wrote {}", shot.path.display()),
@@ -707,6 +768,7 @@ impl Root {
     }
 
     pub fn navigate(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
+        crate::mark(&format!("navigate {route:?}"));
         if *self.route() != route {
             self.history.truncate(self.hist_idx + 1);
             self.history.push(route.clone());
@@ -785,10 +847,36 @@ impl Root {
                 }
                 return;
             }
-            Some(Load::Loading) => return,
+            Some(Load::Loading) => {
+                if play && key == "liked" {
+                    self.liked_play_pending = true;
+                }
+                return;
+            }
             _ => {}
         }
         self.collections.insert(key.clone(), Load::Loading);
+        let nav_start = Instant::now();
+        if let Route::Playlist(id) = route {
+            // Show the last-seen copy straight from disk while the network
+            // fetch (below) checks whether it is still current.
+            let id = id.clone();
+            let (route, key) = (route.clone(), key.clone());
+            cx.spawn(async move |this, cx| {
+                let cached = rt::run(async move { Ok(Api::playlist_cached(&id).await) }).await.ok().flatten();
+                let Some((p, tracks)) = cached else { return };
+                this.update(cx, |this, cx| {
+                    if matches!(this.collections.get(&key), Some(Load::Loading)) {
+                        let loaded = this.build_collection(&route, &key, Ok((Some(p), None, tracks)), cx);
+                        crate::mark(&format!("collection {key} shown from disk (+{} ms after request)", nav_start.elapsed().as_millis()));
+                        this.collections.insert(key, loaded);
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
         let api = self.api.clone();
         let route = route.clone();
         cx.spawn(async move |this, cx| {
@@ -803,81 +891,21 @@ impl Root {
             })
             .await;
             this.update(cx, |this, cx| {
-                let loaded = match fetched {
-                    Ok((Some(p), _, tracks)) => {
-                        let owner = p.owner.display_name.clone().unwrap_or(p.owner.id.clone());
-                        let mut owner_line = owner;
-                        if let Some(f) = p.followers.as_ref().and_then(|f| f.total).filter(|f| *f > 0) {
-                            owner_line.push_str(&format!(" • {} saves", fmt_count(f as u64)));
-                        }
-                        let desc = p
-                            .description
-                            .clone()
-                            .filter(|d| !d.is_empty())
-                            .map(|d| strip_html(&d).into());
-                        Load::Ready(this.make_collection(
-                            route.clone(),
-                            "Playlist",
-                            p.name.clone().into(),
-                            desc,
-                            owner_line.into(),
-                            p.image(640),
-                            tracks,
-                            true,
-                        ))
+                let loaded = this.build_collection(&route, &key, fetched, cx);
+                crate::mark(&format!("collection {key} ready (+{} ms after request)", nav_start.elapsed().as_millis()));
+                // Keep the disk-cache copy (and its scroll position) if the
+                // network says nothing changed.
+                let unchanged = match (this.collections.get(&key), &loaded) {
+                    (Some(Load::Ready(old)), Load::Ready(new)) => {
+                        old.title == new.title
+                            && old.tracks.len() == new.tracks.len()
+                            && old.tracks.iter().zip(&new.tracks).all(|(a, b)| a.id == b.id)
                     }
-                    Ok((_, Some(a), tracks)) => {
-                        let artist = a.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
-                        let year = a.release_date.as_deref().and_then(|d| d.get(..4)).unwrap_or("");
-                        let kind = match a.album_type.as_deref() {
-                            Some("single") => "Single",
-                            Some("compilation") => "Compilation",
-                            _ => "Album",
-                        };
-                        let mut c = this.make_collection(
-                            route.clone(),
-                            kind,
-                            a.name.clone().into(),
-                            None,
-                            format!("{artist} • {year}").into(),
-                            pick_image(&a.images, 640),
-                            tracks,
-                            false,
-                        );
-                        c.album_artist = a.artists.first().and_then(|r| Some((r.id.clone()?, r.name.clone())));
-                        c.year = a.release_date.as_deref().and_then(|d| d.get(..4)).map(str::to_string);
-                        if let Some(d) = a.release_date.as_deref() {
-                            c.footer.push(fmt_date_long(d));
-                        }
-                        for cr in &a.copyrights {
-                            c.footer.push(fmt_copyright(&cr.kind, &cr.text));
-                        }
-                        if c.footer.len() == 1 {
-                            if let Some(l) = a.label.as_deref().filter(|l| !l.is_empty()) {
-                                c.footer.push(l.to_string());
-                            }
-                        }
-                        if let Some((artist_id, _)) = c.album_artist.clone() {
-                            this.load_album_extras(key.clone(), a.id.clone(), artist_id, cx);
-                        }
-                        Load::Ready(c)
-                    }
-                    Ok((None, None, tracks)) => {
-                        this.liked_ids = tracks.iter().filter_map(|t| t.id.clone()).collect();
-                        Load::Ready(this.make_collection(
-                            Route::Liked,
-                            "Playlist",
-                            "Liked Songs".into(),
-                            None,
-                            this.me_name(),
-                            None,
-                            tracks,
-                            true,
-                        ))
-                    }
-                    Err(e) => Load::Failed(format!("{e:#}")),
+                    _ => false,
                 };
-                this.collections.insert(key, loaded);
+                if !unchanged {
+                    this.collections.insert(key, loaded);
+                }
                 if play {
                     this.play_route(&route, cx);
                 }
@@ -886,6 +914,90 @@ impl Root {
             .ok();
         })
         .detach();
+    }
+
+    /// Turn a fetch result (or a disk-cache hit) into the page model.
+    fn build_collection(
+        &mut self,
+        route: &Route,
+        key: &str,
+        fetched: anyhow::Result<(Option<Playlist>, Option<Album>, Vec<Track>)>,
+        cx: &mut Context<Self>,
+    ) -> Load<Collection> {
+        match fetched {
+            Ok((Some(p), _, tracks)) => {
+                let owner = p.owner.display_name.clone().unwrap_or(p.owner.id.clone());
+                let mut owner_line = owner;
+                if let Some(f) = p.followers.as_ref().and_then(|f| f.total).filter(|f| *f > 0) {
+                    owner_line.push_str(&format!(" • {} saves", fmt_count(f as u64)));
+                }
+                let desc = p
+                    .description
+                    .clone()
+                    .filter(|d| !d.is_empty())
+                    .map(|d| strip_html(&d).into());
+                Load::Ready(self.make_collection(
+                    route.clone(),
+                    "Playlist",
+                    p.name.clone().into(),
+                    desc,
+                    owner_line.into(),
+                    p.image(640),
+                    tracks,
+                    true,
+                ))
+            }
+            Ok((_, Some(a), tracks)) => {
+                let artist = a.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
+                let year = a.release_date.as_deref().and_then(|d| d.get(..4)).unwrap_or("");
+                let kind = match a.album_type.as_deref() {
+                    Some("single") => "Single",
+                    Some("compilation") => "Compilation",
+                    _ => "Album",
+                };
+                let mut c = self.make_collection(
+                    route.clone(),
+                    kind,
+                    a.name.clone().into(),
+                    None,
+                    format!("{artist} • {year}").into(),
+                    pick_image(&a.images, 640),
+                    tracks,
+                    false,
+                );
+                c.album_artist = a.artists.first().and_then(|r| Some((r.id.clone()?, r.name.clone())));
+                c.year = a.release_date.as_deref().and_then(|d| d.get(..4)).map(str::to_string);
+                if let Some(d) = a.release_date.as_deref() {
+                    c.footer.push(fmt_date_long(d));
+                }
+                for cr in &a.copyrights {
+                    c.footer.push(fmt_copyright(&cr.kind, &cr.text));
+                }
+                if c.footer.len() == 1 {
+                    if let Some(l) = a.label.as_deref().filter(|l| !l.is_empty()) {
+                        c.footer.push(l.to_string());
+                    }
+                }
+                if let Some((artist_id, _)) = c.album_artist.clone() {
+                    self.load_album_extras(key.to_string(), a.id.clone(), artist_id, cx);
+                }
+                Load::Ready(c)
+            }
+            Ok((None, None, tracks)) => {
+                self.liked_ids = tracks.iter().filter_map(|t| t.id.clone()).collect();
+                Load::Ready(self.make_collection(
+                    Route::Liked,
+                    "Playlist",
+                    "Liked Songs".into(),
+                    None,
+                    self.me_name(),
+                    None,
+                    tracks,
+                    true,
+                ))
+            }
+            Err(e) => Load::Failed(format!("{e:#}")),
+        }
     }
 
     /// Artist avatar + "More by" row for an album page; failures are ignored.

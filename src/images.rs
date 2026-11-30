@@ -18,11 +18,13 @@ enum Entry {
 pub struct Images {
     api: Api,
     entries: HashMap<String, Entry>,
+    inflight: usize,
+    done: usize,
 }
 
 impl Images {
     pub fn new(api: Api) -> Self {
-        Self { api, entries: HashMap::new() }
+        Self { api, entries: HashMap::new(), inflight: 0, done: 0 }
     }
 
     /// Returns the image if loaded; otherwise starts loading and returns None.
@@ -33,12 +35,30 @@ impl Images {
             None => {}
         }
         self.entries.insert(url.to_string(), Entry::Loading);
+        self.inflight += 1;
         let api = self.api.clone();
         let key = url.to_string();
         let fetch = rt::run(async move {
-            let bytes = api.image_bytes(&key).await?;
-            let color = average_color(&bytes);
-            anyhow::Ok((bytes, color))
+            let bytes = match disk_read(&key).await {
+                Some(b) => {
+                    crate::mark("first image from disk cache");
+                    b
+                }
+                None => {
+                    // Cap concurrent downloads so cover art doesn't starve API calls.
+                    let _permit = download_slots().acquire().await?;
+                    let b = api.image_bytes(&key).await?;
+                    disk_write(&key, &b);
+                    b
+                }
+            };
+            // Color extraction decodes the image: keep it off the UI thread.
+            let color = tokio::task::spawn_blocking(move || {
+                let c = average_color(&bytes);
+                (bytes, c)
+            })
+            .await?;
+            anyhow::Ok((color.0, color.1))
         });
         let key = url.to_string();
         cx.spawn(async move |this, cx| {
@@ -55,6 +75,12 @@ impl Images {
                     }
                 };
                 this.entries.insert(key, entry);
+                this.done += 1;
+                this.inflight -= 1;
+                crate::mark(&format!("image #{} shown", this.done));
+                if this.inflight == 0 {
+                    crate::mark(&format!("images idle ({} loaded)", this.done));
+                }
                 cx.notify();
             })
             .ok();
@@ -68,6 +94,37 @@ impl Images {
             Some(Entry::Ready(_, c)) => Some(*c),
             _ => None,
         }
+    }
+}
+
+fn download_slots() -> &'static tokio::sync::Semaphore {
+    static S: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    S.get_or_init(|| tokio::sync::Semaphore::new(8))
+}
+
+fn cache_path(url: &str) -> Option<std::path::PathBuf> {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(url.as_bytes());
+    let name: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
+    Some(dirs::cache_dir()?.join("riff").join("img").join(name))
+}
+
+async fn disk_read(url: &str) -> Option<Vec<u8>> {
+    if std::env::var_os("RIFF_NO_SNAPSHOT").is_some() {
+        return None; // true cold start: ignore the image cache too
+    }
+    let path = cache_path(url)?;
+    tokio::fs::read(path).await.ok().filter(|b| !b.is_empty())
+}
+
+fn disk_write(url: &str, bytes: &[u8]) {
+    let Some(path) = cache_path(url) else { return };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(tmp, path);
     }
 }
 

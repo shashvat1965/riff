@@ -362,6 +362,9 @@ impl<T: IntoElement> When for T {}
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::mark("first render");
+        crate::RENDERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _render_timer = crate::RenderTimer::start();
         if let Some((url, step)) = self.login_prompt.clone() {
             return self.render_login(url, step).into_any_element();
         }
