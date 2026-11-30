@@ -1,14 +1,17 @@
 //! Main view pages: Home, playlist/album/Liked Songs, artist, search.
 
+use chrono::Timelike;
 use gpui::{
-    AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, linear_color_stop,
+    AnyElement, Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ObjectFit, ParentElement,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage, Window, div, img, linear_color_stop,
     linear_gradient, list, px,
 };
 
-use super::{When, big_play, icon, icon_button};
-use crate::api::Track;
-use crate::app::{Load, Root, Route, Tile, TileKind, fmt_count, fmt_date, fmt_ms, fmt_total};
+use super::{When, big_play, icon, icon_button, skeleton};
+use crate::api::{Track, pick_image};
+use crate::app::{
+    DiscoFilter, HomeData, Load, Root, Route, Tile, TileKind, fmt_count, fmt_date, fmt_ms, fmt_total,
+};
 use crate::theme;
 
 #[derive(Clone)]
@@ -25,6 +28,18 @@ struct RowCols {
     added: bool,
 }
 
+// Layout constants (logical px) shared by the pages and the sticky header math.
+const BAR_H: f32 = 64.;
+const HEADER_H: f32 = 340.;
+/// Play/shuffle row under a collection header (24 + 56 + 24).
+const ACTION_H: f32 = 104.;
+const BANNER_H: f32 = 380.;
+const CARD_W: f32 = 184.;
+const CARD_GAP: f32 = 4.;
+const PAGE_PAD: f32 = 24.;
+/// How many cards a "Show all" grid renders at most.
+const GRID_CAP: usize = 120;
+
 fn header_color(c: Option<Hsla>) -> Hsla {
     c.unwrap_or(Hsla { h: 0.0, s: 0.0, l: 0.33, a: 1.0 })
 }
@@ -35,6 +50,35 @@ fn darken(c: Hsla, by: f32) -> Hsla {
 
 fn with_alpha(c: Hsla, a: f32) -> Hsla {
     Hsla { a, ..c }
+}
+
+fn greeting_for_hour(hour: u32) -> &'static str {
+    match hour {
+        5..=11 => "Good morning",
+        12..=17 => "Good afternoon",
+        _ => "Good evening",
+    }
+}
+
+fn greeting() -> &'static str {
+    greeting_for_hour(chrono::Local::now().hour())
+}
+
+/// How many 184px cards (4px apart) fit in a card row on a main panel of
+/// `main_w`. The row bleeds 12px past the page padding on each side so the
+/// first card's cover lines up with the heading.
+pub fn cards_that_fit(main_w: f32) -> usize {
+    let row_w = main_w - 2. * PAGE_PAD + 24.;
+    (((row_w + CARD_GAP) / (CARD_W + CARD_GAP)).floor() as i64).max(1) as usize
+}
+
+/// Fade-in for the sticky bar: 0 until `start` px of scroll, 1 after 80px more.
+fn bar_opacity(offset: f32, start: f32) -> f32 {
+    ((offset - start) / 80.).clamp(0., 1.)
+}
+
+fn songs_line(count: usize, total_ms: u64) -> String {
+    format!("{} {}, {}", count, if count == 1 { "song" } else { "songs" }, fmt_total(total_ms))
 }
 
 fn centered_message(title: &str, detail: Option<String>) -> AnyElement {
@@ -58,54 +102,160 @@ fn centered_message(title: &str, detail: Option<String>) -> AnyElement {
         .into_any_element()
 }
 
+/// Home sections in display order: (route key, heading).
+const HOME_SECTIONS: [(&str, &str); 5] = [
+    ("recent", "Jump back in"),
+    ("top-artists", "Your top artists"),
+    ("playlists", "Your playlists"),
+    ("albums", "Albums you saved"),
+    ("on-repeat", "On repeat"),
+];
+
+fn home_tiles(h: &HomeData, key: &str) -> Vec<Tile> {
+    match key {
+        "recent" => h.recent.clone(),
+        "top-artists" => h.top_artists.clone(),
+        "playlists" => h.your_playlists.clone(),
+        "albums" => h.saved_albums.clone(),
+        "on-repeat" => {
+            let mut seen = std::collections::HashSet::new();
+            h.top_tracks
+                .iter()
+                .filter_map(|t| {
+                    let album = t.album.as_ref()?;
+                    let id = album.id.clone()?;
+                    seen.insert(id.clone()).then(|| Tile {
+                        title: t.name.clone().into(),
+                        subtitle: t.artist_names().into(),
+                        image: pick_image(&album.images, 300),
+                        route: Route::Album(id),
+                        kind: TileKind::Album,
+                    })
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn chip(id: impl Into<gpui::ElementId>, label: &str, active: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px_3()
+        .py(px(6.))
+        .rounded_full()
+        .cursor_pointer()
+        .text_sm()
+        .font_weight(FontWeight::MEDIUM)
+        .when_else(
+            active,
+            |d| d.bg(theme::text()).text_color(gpui::black()),
+            |d| d.bg(theme::tile()).hover(|s| s.bg(theme::tile_hover())),
+        )
+        .child(label.to_string())
+}
+
+/// Own "verified artist" badge: a blue seal with a white tick.
+fn verified_badge(size: f32) -> Div {
+    div()
+        .relative()
+        .size(px(size))
+        .flex_none()
+        .child(
+            div()
+                .absolute()
+                .top(px(size * 0.2))
+                .left(px(size * 0.2))
+                .size(px(size * 0.6))
+                .rounded_full()
+                .bg(gpui::white()),
+        )
+        .child(div().absolute().top_0().left_0().child(icon("verified", px(size), gpui::rgb(0x3d91f4))))
+}
+
 impl Root {
+    /// Main panel width: window minus the 300px library and (optional) 320px
+    /// now-playing panel plus the 8px gutters.
+    fn estimate_main_w(&self, window: &Window) -> f32 {
+        let vw = f32::from(window.viewport_size().width);
+        let side = 16. + 300. + 8. + if self.right_panel { 320. + 8. } else { 0. };
+        (vw - side).max(400.)
+    }
+
     pub fn render_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        self.main_w = self.estimate_main_w(window);
         match self.route().clone() {
             Route::Home => self.render_home(cx),
             Route::Search => self.render_search(window, cx),
             Route::Artist(id) => self.render_artist(&id, cx),
-            route => {
-                let key = route.collection_key().unwrap();
-                if !self.collections.contains_key(&key) {
-                    self.ensure_loaded(&route, false, cx);
-                }
-                match self.collections.get(&key) {
-                    Some(Load::Ready(c)) => {
-                        let state = c.list.clone();
-                        let key2 = key.clone();
-                        list(
-                            state,
-                            cx.processor(move |this, ix: usize, _window, cx| {
-                                this.render_collection_item(&key2, ix, cx)
-                            }),
-                        )
-                        .size_full()
-                        .into_any_element()
-                    }
-                    Some(Load::Failed(err)) => centered_message("Couldn't load this page", Some(err.clone())),
-                    _ => centered_message("", None),
-                }
-            }
+            Route::Section(key) => self.render_section(&key, cx),
+            route => self.render_collection_page(&route, cx),
         }
+    }
+
+    /// The 64px bar that fades in over a page once its big header scrolls away.
+    fn sticky_bar(&self, id: &'static str, title: SharedString, color: Hsla, t: f32, route: Route, cx: &mut Context<Self>) -> AnyElement {
+        let playing = self.playback.is_current_context(&route) && self.playback.playing;
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .h(px(BAR_H))
+            .px_6()
+            .flex()
+            .items_center()
+            .gap_4()
+            .bg(color)
+            .opacity(t)
+            .child(big_play(id, px(48.), playing).on_click(cx.listener(move |this, _, _, cx| this.play_route(&route, cx))))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_2xl()
+                    .font_weight(FontWeight::BOLD)
+                    .child(title),
+            )
+            .into_any_element()
+    }
+
+    fn section_header(&self, title: &str, show_all: Option<Route>, id: impl Into<gpui::ElementId>, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .items_end()
+            .justify_between()
+            .child(div().text_2xl().font_weight(FontWeight::BOLD).child(title.to_string()))
+            .when(show_all.is_some(), |d| {
+                let route = show_all.clone().unwrap();
+                d.child(
+                    div()
+                        .id(id.into())
+                        .cursor_pointer()
+                        .text_sm()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme::subdued())
+                        .hover(|s| s.text_color(theme::text()).underline())
+                        .child("Show all")
+                        .on_click(cx.listener(move |this, _, window, cx| this.navigate(route.clone(), window, cx))),
+                )
+            })
     }
 
     // ---------------------------------------------------------------- home
 
     fn render_home(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let (shortcuts, sections, top_tracks) = match &self.home {
-            Load::Loading => return centered_message("", None),
+        let (shortcuts, sections) = match &self.home {
+            Load::Loading => return skeleton::home_page(),
             Load::Failed(err) => {
                 return centered_message("Couldn't connect to Spotify", Some(err.clone()));
             }
             Load::Ready(h) => (
                 h.shortcuts.clone(),
-                vec![
-                    ("Recently played", h.recent.clone()),
-                    ("Your top artists", h.top_artists.clone()),
-                    ("Your playlists", h.your_playlists.clone()),
-                    ("Albums you saved", h.saved_albums.clone()),
-                ],
-                h.top_tracks.clone(),
+                HOME_SECTIONS
+                    .iter()
+                    .map(|(key, title)| (*key, *title, home_tiles(h, key)))
+                    .collect::<Vec<_>>(),
             ),
         };
 
@@ -115,7 +265,6 @@ impl Root {
             .map(|c| darken(c, 0.8))
             .unwrap_or(Hsla { h: 0.7, s: 0.3, l: 0.22, a: 1.0 });
 
-        let greeting = greeting();
         let mut shortcut_rows = Vec::new();
         for (row_ix, chunk) in shortcuts.chunks(4).enumerate() {
             let mut row = div().flex().gap_2();
@@ -140,47 +289,24 @@ impl Root {
                 div()
                     .flex()
                     .gap_2()
-                    .child(
-                        div()
-                            .px_3()
-                            .py(px(6.))
-                            .rounded_full()
-                            .bg(theme::text())
-                            .text_color(gpui::black())
-                            .child("All"),
-                    )
-                    .child(div().px_3().py(px(6.)).rounded_full().bg(theme::tile()).child("Music")),
+                    .child(chip("home-chip-all", "All", true))
+                    .child(chip("home-chip-music", "Music", false)),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .child(div().text_2xl().font_weight(FontWeight::BOLD).child(greeting))
-                    .children(shortcut_rows),
+                    .gap_4()
+                    .child(div().text_3xl().font_weight(FontWeight::BOLD).child(greeting()))
+                    .child(div().flex().flex_col().gap_2().children(shortcut_rows)),
             );
 
-        for (sec_ix, (title, tiles)) in sections.into_iter().enumerate() {
+        for (sec_ix, (key, title, tiles)) in sections.into_iter().enumerate() {
             if tiles.is_empty() {
                 continue;
             }
-            content = content.child(self.render_card_section(sec_ix, title, &tiles, cx));
-        }
-        if !top_tracks.is_empty() {
-            let tiles: Vec<Tile> = top_tracks
-                .iter()
-                .filter_map(|t| {
-                    let album = t.album.as_ref()?;
-                    Some(Tile {
-                        title: t.name.clone().into(),
-                        subtitle: t.artist_names().into(),
-                        image: crate::api::pick_image(&album.images, 300),
-                        route: Route::Album(album.id.clone()?),
-                        kind: TileKind::Album,
-                    })
-                })
-                .collect();
-            content = content.child(self.render_card_section(9, "On repeat", &tiles, cx));
+            let show_all = (tiles.len() > cards_that_fit(self.main_w)).then(|| Route::Section(key.to_string()));
+            content = content.child(self.render_card_row(sec_ix, title, &tiles, show_all, cx));
         }
 
         div()
@@ -209,7 +335,7 @@ impl Root {
     }
 
     fn render_shortcut(&mut self, ix: usize, tile: Tile, cx: &mut Context<Self>) -> AnyElement {
-        let cover = self.tile_cover(&tile, px(64.), px(4.), cx);
+        let cover = self.tile_cover(&tile, px(48.), px(0.), cx);
         let playing = self.playback.is_current_context(&tile.route) && self.playback.playing;
         let route = tile.route.clone();
         let play = tile.route.clone();
@@ -218,17 +344,17 @@ impl Root {
             .group("shortcut")
             .flex_1()
             .min_w_0()
-            .h(px(64.))
+            .h(px(48.))
             .flex()
             .items_center()
             .gap_3()
             .pr_2()
-            .rounded_md()
+            .rounded(px(4.))
             .overflow_hidden()
             .bg(theme::tile())
             .hover(|s| s.bg(theme::tile_hover()))
             .cursor_pointer()
-            .child(div().rounded_l_md().overflow_hidden().child(cover))
+            .child(div().flex_none().overflow_hidden().child(cover))
             .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::BOLD).child(tile.title.clone()))
             .child(
                 div()
@@ -247,44 +373,43 @@ impl Root {
             .into_any_element()
     }
 
-    fn render_card_section(&mut self, sec_ix: usize, title: &str, tiles: &[Tile], cx: &mut Context<Self>) -> AnyElement {
+    /// One row of cards: as many as fit the panel width. Kept for search.
+    pub fn render_card_section(&mut self, sec_ix: usize, title: &str, tiles: &[Tile], cx: &mut Context<Self>) -> AnyElement {
+        self.render_card_row(sec_ix, title, tiles, None, cx)
+    }
+
+    fn card_row_el(&mut self, sec_ix: usize, tiles: &[Tile], cx: &mut Context<Self>) -> Div {
         let mut row = div().flex().gap_1().overflow_hidden().mx(px(-12.));
-        for (i, tile) in tiles.iter().take(10).enumerate() {
+        for (i, tile) in tiles.iter().take(cards_that_fit(self.main_w)).enumerate() {
             row = row.child(self.render_card(sec_ix * 100 + i, tile.clone(), cx));
         }
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .items_end()
-                    .justify_between()
-                    .child(div().text_2xl().font_weight(FontWeight::BOLD).child(title.to_string()))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme::subdued())
-                            .child("Show all"),
-                    ),
-            )
-            .child(row)
-            .into_any_element()
+        row
+    }
+
+    fn render_card_row(
+        &mut self,
+        sec_ix: usize,
+        title: &str,
+        tiles: &[Tile],
+        show_all: Option<Route>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let row = self.card_row_el(sec_ix, tiles, cx);
+        let header = self.section_header(title, show_all, ("show-all-sec", sec_ix), cx);
+        div().flex().flex_col().gap_2().child(header).child(row).into_any_element()
     }
 
     pub fn render_card(&mut self, ix: usize, tile: Tile, cx: &mut Context<Self>) -> AnyElement {
         let size = px(160.);
+        let artist = tile.kind == TileKind::Artist;
         let cover = self.tile_cover(&tile, size, px(6.), cx);
         let playing = self.playback.is_current_context(&tile.route) && self.playback.playing;
         let route = tile.route.clone();
         let play = tile.route.clone();
-        let artist = tile.kind == TileKind::Artist;
         div()
             .id(("card", ix))
             .group("card")
-            .w(px(184.))
+            .w(px(CARD_W))
             .flex_none()
             .p_3()
             .rounded_md()
@@ -292,7 +417,7 @@ impl Root {
             .hover(|s| s.bg(theme::card_hover()))
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_3()
             .child(
                 div()
                     .relative()
@@ -317,7 +442,8 @@ impl Root {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(div().truncate().text_base().child(tile.title.clone()))
+                    .when(artist, |d| d.text_center())
+                    .child(div().truncate().text_base().font_weight(FontWeight::BOLD).child(tile.title.clone()))
                     .child(
                         div()
                             .text_sm()
@@ -331,7 +457,106 @@ impl Root {
             .into_any_element()
     }
 
+    // ------------------------------------------------------------- section
+
+    /// Title + tiles behind a "Show all" route, or a placeholder element while
+    /// the data is still loading.
+    fn section_tiles(&mut self, key: &str, cx: &mut Context<Self>) -> Result<(String, Vec<Tile>), AnyElement> {
+        if let Some((kind, id)) = key.split_once(':') {
+            if !self.artists.contains_key(id) {
+                self.ensure_loaded(&Route::Artist(id.to_string()), false, cx);
+            }
+            return match self.artists.get(id) {
+                Some(Load::Ready(p)) => Ok(match kind {
+                    "related" => ("Fans also like".into(), p.related.iter().map(Tile::artist).collect()),
+                    _ => ("Discography".into(), p.albums.iter().map(Tile::album).collect()),
+                }),
+                Some(Load::Failed(e)) => Err(centered_message("Couldn't load this page", Some(e.clone()))),
+                _ => Err(skeleton::grid_page()),
+            };
+        }
+        match &self.home {
+            Load::Ready(h) => {
+                let title = HOME_SECTIONS.iter().find(|(k, _)| *k == key).map(|(_, t)| *t).unwrap_or("Home");
+                Ok((title.to_string(), home_tiles(h, key)))
+            }
+            Load::Failed(e) => Err(centered_message("Couldn't connect to Spotify", Some(e.clone()))),
+            Load::Loading => Err(skeleton::grid_page()),
+        }
+    }
+
+    fn render_section(&mut self, key: &str, cx: &mut Context<Self>) -> AnyElement {
+        let (title, tiles) = match self.section_tiles(key, cx) {
+            Ok(x) => x,
+            Err(el) => return el,
+        };
+        let mut grid = div().flex().flex_wrap().gap_1().mx(px(-12.));
+        for (i, tile) in tiles.into_iter().take(GRID_CAP).enumerate() {
+            grid = grid.child(self.render_card(i, tile, cx));
+        }
+        div()
+            .id(SharedString::from(format!("section-{key}")))
+            .size_full()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .px_6()
+                    .pt_6()
+                    .pb_10()
+                    .child(div().text_3xl().font_weight(FontWeight::BOLD).child(title))
+                    .child(grid),
+            )
+            .into_any_element()
+    }
+
     // ---------------------------------------------------------- collection
+
+    fn render_collection_page(&mut self, route: &Route, cx: &mut Context<Self>) -> AnyElement {
+        let key = route.collection_key().unwrap();
+        if !self.collections.contains_key(&key) {
+            self.ensure_loaded(route, false, cx);
+        }
+        let (state, title, image, cols) = match self.collections.get(&key) {
+            Some(Load::Ready(c)) => (
+                c.list.clone(),
+                c.title.clone(),
+                c.image.clone(),
+                RowCols { cover: c.show_album_column, album: c.show_album_column, added: c.show_album_column },
+            ),
+            Some(Load::Failed(err)) => return centered_message("Couldn't load this page", Some(err.clone())),
+            _ => return skeleton::collection_page(),
+        };
+        let top = state.logical_scroll_top();
+        let offset = if top.item_ix > 0 { f32::MAX } else { f32::from(top.offset_in_item) };
+        let color = if *route == Route::Liked {
+            Hsla::from(gpui::rgb(0x5038a0))
+        } else {
+            header_color(self.image_color(image.as_deref(), cx))
+        };
+        let t = bar_opacity(offset, HEADER_H - BAR_H - 60.);
+        let show_table = offset >= HEADER_H + ACTION_H - BAR_H;
+
+        let key2 = key.clone();
+        let mut page = div().relative().size_full().child(
+            list(
+                state,
+                cx.processor(move |this, ix: usize, _window, cx| this.render_collection_item(&key2, ix, cx)),
+            )
+            .size_full(),
+        );
+        if show_table {
+            page = page.child(
+                div().absolute().top(px(BAR_H)).left_0().right_0().bg(theme::surface()).child(table_header(cols)),
+            );
+        }
+        if t > 0. {
+            page = page.child(self.sticky_bar("collection-sticky-play", title, color, t, route.clone(), cx));
+        }
+        page.into_any_element()
+    }
 
     fn render_collection_item(&mut self, key: &str, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let Some(Load::Ready(c)) = self.collections.get(key) else {
@@ -343,23 +568,43 @@ impl Root {
             return self.render_collection_header(key, cols, cx);
         }
         if ix == n + 1 {
-            let footer = c
-                .tracks
-                .first()
-                .and_then(|t| t.album.as_ref())
-                .and_then(|a| a.release_date.clone())
-                .filter(|_| !c.show_album_column);
-            return div()
-                .h(px(120.))
-                .px_8()
-                .pt_6()
-                .text_color(theme::subdued())
-                .text_sm()
-                .when(footer.is_some(), |d| d.child(fmt_date(&footer.unwrap_or_default())))
-                .into_any_element();
+            let footer = c.footer.clone();
+            let more_by = c.more_by.clone();
+            let artist = c.album_artist.clone();
+            return self.render_collection_footer(footer, more_by, artist, cx);
         }
         let track = c.tracks[ix - 1].clone();
         self.render_track_row(RowSource::Collection(key.to_string()), ix - 1, &track, cols, cx)
+    }
+
+    fn render_collection_footer(
+        &mut self,
+        footer: Vec<String>,
+        more_by: Vec<Tile>,
+        artist: Option<(String, String)>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut lines = div().flex().flex_col().gap(px(2.)).text_color(theme::subdued());
+        for (i, line) in footer.iter().enumerate() {
+            lines = lines.child(div().text_size(if i == 0 { px(14.) } else { px(11.) }).child(line.clone()));
+        }
+        let more = match (more_by.is_empty(), artist) {
+            (false, Some((id, name))) => {
+                let show_all = (more_by.len() > cards_that_fit(self.main_w)).then(|| Route::Section(format!("disco:{id}")));
+                Some(self.render_card_row(300, &format!("More by {name}"), &more_by, show_all, cx))
+            }
+            _ => None,
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_8()
+            .px_6()
+            .pt_6()
+            .pb_10()
+            .child(div().px_4().child(lines))
+            .when(more.is_some(), |d| d.child(more.unwrap_or_else(|| div().into_any_element())))
+            .into_any_element()
     }
 
     fn render_collection_header(&mut self, key: &str, cols: RowCols, cx: &mut Context<Self>) -> AnyElement {
@@ -372,12 +617,11 @@ impl Root {
         let description = c.description.clone();
         let image = c.image.clone();
         let count = c.tracks.len();
-        let meta = format!(
-            "{} • {} songs, {}",
-            c.owner_line,
-            count,
-            fmt_total(c.total_ms())
-        );
+        let songs = songs_line(count, c.total_ms());
+        let owner_line = c.owner_line.clone();
+        let album_artist = c.album_artist.clone();
+        let avatar_url = c.avatar.clone();
+        let year = c.year.clone();
         let liked = route == Route::Liked;
         let color = if liked {
             Hsla::from(gpui::rgb(0x5038a0))
@@ -396,12 +640,48 @@ impl Root {
         let playing = self.playback.is_current_context(&route) && self.playback.playing;
         let play_route = route.clone();
 
+        // Albums: avatar + artist link • year • N songs, X min. Others: owner • N songs, X min.
+        let meta = if let Some((artist_id, artist_name)) = album_artist {
+            let avatar = self.cover(avatar_url.as_deref(), px(24.), px(12.), true, cx);
+            let artist_route = Route::Artist(artist_id);
+            let rest = match year {
+                Some(y) => format!(" • {y} • {songs}"),
+                None => format!(" • {songs}"),
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .child(div().mr_1().child(avatar))
+                .child(
+                    div()
+                        .id("album-artist-link")
+                        .cursor_pointer()
+                        .font_weight(FontWeight::BOLD)
+                        .hover(|s| s.underline())
+                        .child(artist_name)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.navigate(artist_route.clone(), window, cx)
+                        })),
+                )
+                .child(div().child(rest))
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .child(format!("{owner_line} • {songs}"))
+        };
+
         div()
             .flex()
             .flex_col()
             .child(
                 div()
-                    .h(px(340.))
+                    .h(px(HEADER_H))
                     .flex()
                     .items_end()
                     .gap_6()
@@ -438,7 +718,7 @@ impl Root {
                                         .child(description.unwrap_or_default()),
                                 )
                             })
-                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(meta)),
+                            .child(meta),
                     ),
             )
             .child(
@@ -450,11 +730,11 @@ impl Root {
                     ))
                     .child(
                         div()
+                            .h(px(ACTION_H))
                             .flex()
                             .items_center()
                             .gap_6()
                             .px_6()
-                            .py_6()
                             .child(big_play("collection-play", px(56.), playing).on_click(cx.listener(
                                 move |this, _, _, cx| this.play_route(&play_route, cx),
                             )))
@@ -712,61 +992,158 @@ impl Root {
         if !self.artists.contains_key(id) {
             self.ensure_loaded(&Route::Artist(id.to_string()), false, cx);
         }
-        let (artist, top, albums) = match self.artists.get(id) {
-            Some(Load::Ready(p)) => (p.artist.clone(), p.top.clone(), p.albums.clone()),
+        let (artist, top, albums, related) = match self.artists.get(id) {
+            Some(Load::Ready(p)) => (p.artist.clone(), p.top.clone(), p.albums.clone(), p.related.clone()),
             Some(Load::Failed(e)) => return centered_message("Couldn't load this artist", Some(e.clone())),
-            _ => return centered_message("", None),
+            _ => return skeleton::artist_page(),
         };
-        let image = crate::api::pick_image(&artist.images, 640);
+        let (scroll, expanded, filter) = {
+            let ui = self.artist_ui.entry(id.to_string()).or_default();
+            (ui.scroll.clone(), ui.expanded, ui.filter)
+        };
+        let image = pick_image(&artist.images, 640);
         let color = header_color(self.image_color(image.as_deref(), cx));
+        let banner_image = self.image(image.as_deref(), cx);
         let route = Route::Artist(id.to_string());
         let playing = self.playback.is_current_context(&route) && self.playback.playing;
         let followers = artist.followers.as_ref().and_then(|f| f.total).unwrap_or(0);
-        let avatar = self.cover(image.as_deref(), px(232.), px(0.), true, cx);
         let cols = RowCols { cover: true, album: false, added: false };
 
-        let mut popular = div().flex().flex_col();
-        for (i, t) in top.iter().take(10).enumerate() {
-            popular = popular.child(self.render_track_row(RowSource::ArtistTop(id.to_string()), i, t, cols, cx));
-        }
-        let tiles: Vec<Tile> = albums.iter().map(Tile::album).collect();
-        let discography = (!tiles.is_empty()).then(|| self.render_card_section(50, "Discography", &tiles, cx));
+        let offset = -f32::from(scroll.offset().y);
+        let t = bar_opacity(offset, BANNER_H - BAR_H - 60.);
 
-        div()
-            .id("artist-scroll")
-            .size_full()
-            .overflow_y_scroll()
+        // Banner: full-bleed artist image, dark gradient, name bottom-left.
+        let name_size = if artist.name.chars().count() > 18 { px(64.) } else { px(96.) };
+        let banner = div()
+            .relative()
+            .h(px(BANNER_H))
+            .flex_none()
+            .overflow_hidden()
+            .bg(linear_gradient(
+                180.,
+                linear_color_stop(color, 0.),
+                linear_color_stop(darken(color, 0.6), 1.),
+            ))
+            .when(banner_image.is_some(), |d| {
+                d.child(
+                    img(banner_image.clone().unwrap())
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .object_fit(ObjectFit::Cover),
+                )
+            })
             .child(
                 div()
-                    .h(px(340.))
-                    .flex()
-                    .items_end()
-                    .gap_6()
-                    .px_6()
-                    .pb_6()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
                     .bg(linear_gradient(
                         180.,
-                        linear_color_stop(color, 0.),
-                        linear_color_stop(darken(color, 0.6), 1.),
-                    ))
-                    .child(div().rounded_full().shadow_2xl().child(avatar))
+                        linear_color_stop(with_alpha(gpui::black(), 0.05), 0.),
+                        linear_color_stop(with_alpha(gpui::black(), 0.8), 1.),
+                    )),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .bottom_0()
+                    .right_0()
+                    .px_6()
+                    .pb_6()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
                     .child(
                         div()
                             .flex()
-                            .flex_col()
+                            .items_center()
                             .gap_2()
-                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Artist"))
-                            .child(
-                                div()
-                                    .text_size(px(88.))
-                                    .line_height(px(96.))
-                                    .font_weight(FontWeight::BLACK)
-                                    .line_clamp(1)
-                                    .child(artist.name.clone()),
-                            )
-                            .child(div().text_base().child(format!("{} followers", fmt_count(followers as u64)))),
-                    ),
-            )
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(verified_badge(24.))
+                            .child("Verified Artist"),
+                    )
+                    .child(
+                        div()
+                            .text_size(name_size)
+                            .line_height(name_size * 1.05)
+                            .font_weight(FontWeight::BLACK)
+                            .line_clamp(1)
+                            .child(artist.name.clone()),
+                    )
+                    .child(div().text_base().child(format!("{} followers", fmt_count(followers as u64)))),
+            );
+
+        let shown = if expanded { 10 } else { 5 };
+        let mut popular = div().flex().flex_col();
+        for (i, t) in top.iter().take(shown).enumerate() {
+            popular = popular.child(self.render_track_row(RowSource::ArtistTop(id.to_string()), i, t, cols, cx));
+        }
+        let toggle = (top.len() > 5).then(|| {
+            let aid = id.to_string();
+            div()
+                .id("popular-toggle")
+                .mx_6()
+                .px_4()
+                .py_2()
+                .cursor_pointer()
+                .text_sm()
+                .font_weight(FontWeight::BOLD)
+                .text_color(theme::subdued())
+                .hover(|s| s.text_color(theme::text()))
+                .child(if expanded { "Show less" } else { "See more" })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let ui = this.artist_ui.entry(aid.clone()).or_default();
+                    ui.expanded = !ui.expanded;
+                    cx.notify();
+                }))
+        });
+
+        // Discography with filter chips.
+        let kind_of = |a: &crate::api::Album| a.album_type.clone().unwrap_or_default();
+        let tiles: Vec<Tile> = albums
+            .iter()
+            .filter(|a| match filter {
+                DiscoFilter::Popular => true,
+                DiscoFilter::Albums => kind_of(a) == "album",
+                DiscoFilter::Singles => kind_of(a) == "single",
+            })
+            .map(Tile::album)
+            .collect();
+        let chips = div().flex().gap_2().children([
+            (DiscoFilter::Popular, "Popular releases", "disco-chip-popular"),
+            (DiscoFilter::Albums, "Albums", "disco-chip-albums"),
+            (DiscoFilter::Singles, "Singles and EPs", "disco-chip-singles"),
+        ].map(|(f, label, cid)| {
+            let aid = id.to_string();
+            chip(cid, label, filter == f).on_click(cx.listener(move |this, _, _, cx| {
+                this.artist_ui.entry(aid.clone()).or_default().filter = f;
+                cx.notify();
+            }))
+        }));
+        let discography = (!albums.is_empty()).then(|| {
+            let show_all = (tiles.len() > cards_that_fit(self.main_w)).then(|| Route::Section(format!("disco:{id}")));
+            let header = self.section_header("Discography", show_all, "show-all-disco", cx);
+            let row = self.card_row_el(50, &tiles, cx);
+            div().flex().flex_col().gap_3().child(header).child(chips).child(row)
+        });
+        let fans = (!related.is_empty()).then(|| {
+            let tiles: Vec<Tile> = related.iter().map(Tile::artist).collect();
+            let show_all = (tiles.len() > cards_that_fit(self.main_w)).then(|| Route::Section(format!("related:{id}")));
+            self.render_card_row(60, "Fans also like", &tiles, show_all, cx)
+        });
+
+        let play_route = route.clone();
+        let content = div()
+            .id(SharedString::from(format!("artist-scroll-{id}")))
+            .track_scroll(&scroll)
+            .size_full()
+            .overflow_y_scroll()
+            .child(banner)
             .child(
                 div()
                     .bg(linear_gradient(
@@ -779,7 +1156,7 @@ impl Root {
                     .gap_6()
                     .p_6()
                     .child(big_play("artist-play", px(56.), playing).on_click(cx.listener(
-                        move |this, _, _, cx| this.play_route(&route, cx),
+                        move |this, _, _, cx| this.play_route(&play_route, cx),
                     )))
                     .child(
                         icon_button("artist-shuffle", "shuffle", px(28.), self.playback.shuffle)
@@ -787,21 +1164,38 @@ impl Root {
                     )
                     .child(
                         div()
+                            .id("artist-follow")
                             .px_4()
                             .py(px(6.))
                             .rounded_full()
                             .border_1()
                             .border_color(theme::dim())
+                            .hover(|s| s.border_color(theme::text()))
+                            .cursor_pointer()
                             .font_weight(FontWeight::BOLD)
                             .child("Following"),
                     ),
             )
             .child(div().px_6().pb_2().text_2xl().font_weight(FontWeight::BOLD).child("Popular"))
             .child(popular)
-            .when(discography.is_some(), |d| {
-                d.child(div().px_6().pt_8().pb_10().child(discography.unwrap()))
-            })
-            .into_any_element()
+            .children(toggle)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_8()
+                    .px_6()
+                    .pt_8()
+                    .pb_10()
+                    .children(discography)
+                    .children(fans),
+            );
+
+        let mut page = div().relative().size_full().child(content);
+        if t > 0. {
+            page = page.child(self.sticky_bar("artist-sticky-play", artist.name.clone().into(), color, t, route, cx));
+        }
+        page.into_any_element()
     }
 
     // -------------------------------------------------------------- search
@@ -948,9 +1342,43 @@ fn table_header(cols: RowCols) -> AnyElement {
         .into_any_element()
 }
 
-fn greeting() -> &'static str {
-    // Local hour from the system clock via libc-free arithmetic is not
-    // available; use UTC offset from the TZ-aware chrono-less approach:
-    // keep it simple and neutral.
-    "Good to see you"
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn greeting_by_hour() {
+        assert_eq!(greeting_for_hour(0), "Good evening");
+        assert_eq!(greeting_for_hour(4), "Good evening");
+        assert_eq!(greeting_for_hour(5), "Good morning");
+        assert_eq!(greeting_for_hour(11), "Good morning");
+        assert_eq!(greeting_for_hour(12), "Good afternoon");
+        assert_eq!(greeting_for_hour(17), "Good afternoon");
+        assert_eq!(greeting_for_hour(18), "Good evening");
+        assert_eq!(greeting_for_hour(23), "Good evening");
+    }
+
+    #[test]
+    fn cards_fit_width() {
+        // 184 + 4 per extra card; the row is 24px wider than content width.
+        assert_eq!(cards_that_fit(100.), 1);
+        // 8 cards need 8*184 + 7*4 = 1500 -> main_w = 1500 + 48 - 24
+        assert_eq!(cards_that_fit(1524.), 8);
+        assert_eq!(cards_that_fit(1523.), 7);
+    }
+
+    #[test]
+    fn sticky_bar_fade() {
+        assert_eq!(bar_opacity(0., 216.), 0.);
+        assert_eq!(bar_opacity(216., 216.), 0.);
+        assert!((bar_opacity(256., 216.) - 0.5).abs() < 1e-6);
+        assert_eq!(bar_opacity(400., 216.), 1.);
+        assert_eq!(bar_opacity(f32::MAX, 216.), 1.);
+    }
+
+    #[test]
+    fn songs_pluralise() {
+        assert!(songs_line(1, 61_000).starts_with("1 song,"));
+        assert!(songs_line(12, 3_600_000).starts_with("12 songs, 1 hr"));
+    }
 }

@@ -139,6 +139,17 @@ pub struct Album {
     pub total_tracks: Option<u32>,
     #[serde(default)]
     pub label: Option<String>,
+    #[serde(default)]
+    pub copyrights: Vec<Copyright>,
+}
+
+#[derive(Clone, Debug, Deserialize, Default)]
+pub struct Copyright {
+    #[serde(default)]
+    pub text: String,
+    /// "C" (copyright) or "P" (performance/phonographic).
+    #[serde(default, rename = "type")]
+    pub kind: String,
 }
 
 impl Album {
@@ -344,23 +355,45 @@ impl Api {
         Ok((full.album, tracks))
     }
 
-    pub async fn artist(&self, id: &str) -> Result<(Artist, Vec<Track>, Vec<Album>)> {
+    pub async fn artist(&self, id: &str) -> Result<(Artist, Vec<Track>, Vec<Album>, Vec<Artist>)> {
+        let artist: Artist = self.get(&format!("artists/{id}")).await?;
+        let (top, albums, related) =
+            tokio::join!(self.artist_top_tracks(id), self.artist_albums(id, 50), self.related_artists(id));
+        Ok((
+            artist,
+            top.unwrap_or_default(),
+            albums.unwrap_or_default(),
+            related.unwrap_or_default(),
+        ))
+    }
+
+    pub async fn artist_info(&self, id: &str) -> Result<Artist> {
+        self.get(&format!("artists/{id}")).await
+    }
+
+    async fn artist_top_tracks(&self, id: &str) -> Result<Vec<Track>> {
         #[derive(Deserialize)]
         struct Top {
             tracks: Vec<Track>,
         }
-        let artist: Artist = self.get(&format!("artists/{id}")).await?;
-        let top: Vec<Track> = self
-            .get::<Top>(&format!("artists/{id}/top-tracks?market=from_token"))
-            .await
-            .map(|t| t.tracks)
-            .unwrap_or_default();
-        let albums: Vec<Album> = self
-            .get::<Paging<Album>>(&format!("artists/{id}/albums?include_groups=album,single&limit=30"))
-            .await
-            .map(|p| p.items)
-            .unwrap_or_default();
-        Ok((artist, top, albums))
+        Ok(self.get::<Top>(&format!("artists/{id}/top-tracks?market=from_token")).await?.tracks)
+    }
+
+    /// Albums and singles/EPs, newest first.
+    pub async fn artist_albums(&self, id: &str, limit: u32) -> Result<Vec<Album>> {
+        Ok(self
+            .get::<Paging<Album>>(&format!("artists/{id}/albums?include_groups=album,single&limit={limit}"))
+            .await?
+            .items)
+    }
+
+    /// Deprecated by Spotify for new apps; callers ignore failure.
+    pub async fn related_artists(&self, id: &str) -> Result<Vec<Artist>> {
+        #[derive(Deserialize)]
+        struct Rel {
+            artists: Vec<Artist>,
+        }
+        Ok(self.get::<Rel>(&format!("artists/{id}/related-artists")).await?.artists)
     }
 
     pub async fn recently_played(&self) -> Result<Vec<Track>> {

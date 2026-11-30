@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{AppContext as _, 
     App, Bounds, Context, Entity, FocusHandle, Image, ListAlignment, ListState, Pixels,
-    SharedString, Task, Window, px,
+    ScrollHandle, SharedString, Task, Window, px,
 };
 use librespot_playback::player::PlayerEvent;
 use rand::seq::SliceRandom;
@@ -27,6 +27,9 @@ pub enum Route {
     Playlist(String),
     Album(String),
     Artist(String),
+    /// "Show all" grid. Keys: recent, top-artists, playlists, albums,
+    /// on-repeat, disco:<artist id>, related:<artist id>.
+    Section(String),
 }
 
 impl Route {
@@ -119,6 +122,13 @@ pub struct Collection {
     pub tracks: Vec<Track>,
     pub show_album_column: bool,
     pub list: ListState,
+    /// Albums: the (first) artist, shown with an avatar in the header.
+    pub album_artist: Option<(String, String)>,
+    pub avatar: Option<String>,
+    /// Footer lines under the track list (release date, copyrights).
+    pub footer: Vec<String>,
+    pub more_by: Vec<Tile>,
+    pub year: Option<String>,
 }
 
 impl Collection {
@@ -131,6 +141,23 @@ pub struct ArtistPage {
     pub artist: Artist,
     pub top: Vec<Track>,
     pub albums: Vec<Album>,
+    pub related: Vec<Artist>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiscoFilter {
+    #[default]
+    Popular,
+    Albums,
+    Singles,
+}
+
+/// Per-artist-page UI state: scroll position, "Popular" expansion, filter chip.
+#[derive(Default)]
+pub struct ArtistUi {
+    pub scroll: ScrollHandle,
+    pub expanded: bool,
+    pub filter: DiscoFilter,
 }
 
 pub struct HomeData {
@@ -220,6 +247,9 @@ pub struct Root {
     pub home: Load<HomeData>,
     pub collections: HashMap<String, Load<Collection>>,
     pub artists: HashMap<String, Load<ArtistPage>>,
+    pub artist_ui: HashMap<String, ArtistUi>,
+    /// Estimated main-panel width, refreshed on every render (card rows).
+    pub main_w: f32,
     pub search_query: String,
     pub search: Option<Load<SearchResults>>,
     search_seq: u64,
@@ -256,6 +286,8 @@ impl Root {
             home: Load::Loading,
             collections: HashMap::new(),
             artists: HashMap::new(),
+            artist_ui: HashMap::new(),
+            main_w: 900.,
             search_query: String::new(),
             search: None,
             search_seq: 0,
@@ -469,6 +501,11 @@ impl Root {
             tracks,
             show_album_column,
             list,
+            album_artist: None,
+            avatar: None,
+            footer: Vec::new(),
+            more_by: Vec::new(),
+            year: None,
         }
     }
 
@@ -528,7 +565,9 @@ impl Root {
                     .await;
                     this.update(cx, |this, cx| {
                         let page = match res {
-                            Ok((artist, top, albums)) => Load::Ready(ArtistPage { artist, top, albums }),
+                            Ok((artist, top, albums, related)) => {
+                                Load::Ready(ArtistPage { artist, top, albums: dedupe_albums(albums), related })
+                            }
                             Err(e) => Load::Failed(format!("{e:#}")),
                         };
                         this.artists.insert(id.clone(), page);
@@ -603,7 +642,7 @@ impl Root {
                             Some("compilation") => "Compilation",
                             _ => "Album",
                         };
-                        Load::Ready(this.make_collection(
+                        let mut c = this.make_collection(
                             route.clone(),
                             kind,
                             a.name.clone().into(),
@@ -612,7 +651,24 @@ impl Root {
                             pick_image(&a.images, 640),
                             tracks,
                             false,
-                        ))
+                        );
+                        c.album_artist = a.artists.first().and_then(|r| Some((r.id.clone()?, r.name.clone())));
+                        c.year = a.release_date.as_deref().and_then(|d| d.get(..4)).map(str::to_string);
+                        if let Some(d) = a.release_date.as_deref() {
+                            c.footer.push(fmt_date_long(d));
+                        }
+                        for cr in &a.copyrights {
+                            c.footer.push(fmt_copyright(&cr.kind, &cr.text));
+                        }
+                        if c.footer.len() == 1 {
+                            if let Some(l) = a.label.as_deref().filter(|l| !l.is_empty()) {
+                                c.footer.push(l.to_string());
+                            }
+                        }
+                        if let Some((artist_id, _)) = c.album_artist.clone() {
+                            this.load_album_extras(key.clone(), a.id.clone(), artist_id, cx);
+                        }
+                        Load::Ready(c)
                     }
                     Ok((None, None, tracks)) => {
                         this.liked_ids = tracks.iter().filter_map(|t| t.id.clone()).collect();
@@ -632,6 +688,36 @@ impl Root {
                 this.collections.insert(key, loaded);
                 if play {
                     this.play_route(&route, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Artist avatar + "More by" row for an album page; failures are ignored.
+    fn load_album_extras(&mut self, key: String, album_id: String, artist_id: String, cx: &mut Context<Self>) {
+        let api = self.api.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt::run({
+                let artist_id = artist_id.clone();
+                async move {
+                    let (info, albums) = tokio::join!(api.artist_info(&artist_id), api.artist_albums(&artist_id, 50));
+                    anyhow::Ok((info.ok(), albums.unwrap_or_default()))
+                }
+            })
+            .await;
+            let Ok((info, albums)) = res else { return };
+            this.update(cx, |this, cx| {
+                if let Some(Load::Ready(c)) = this.collections.get_mut(&key) {
+                    c.avatar = info.and_then(|a| pick_image(&a.images, 64));
+                    c.more_by = dedupe_albums(albums)
+                        .iter()
+                        .filter(|a| a.id != album_id)
+                        .take(20)
+                        .map(Tile::album)
+                        .collect();
                 }
                 cx.notify();
             })
@@ -998,6 +1084,42 @@ fn build_home(
     }
 }
 
+/// Drop re-releases that share a name (regional/deluxe duplicates keep the first).
+pub fn dedupe_albums(albums: Vec<Album>) -> Vec<Album> {
+    let mut seen = HashSet::new();
+    albums.into_iter().filter(|a| seen.insert(a.name.to_lowercase())).collect()
+}
+
+/// "2023-11-03" -> "November 3, 2023" (also handles year / year-month precision).
+pub fn fmt_date_long(iso: &str) -> String {
+    const MONTHS: [&str; 12] = [
+        "January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+        "November", "December",
+    ];
+    let parts: Vec<&str> = iso.split('-').collect();
+    let month = |m: &str| m.parse::<usize>().ok().filter(|m| (1..=12).contains(m)).map(|m| MONTHS[m - 1]);
+    match parts.as_slice() {
+        [y, m, d] => match (month(m), d.parse::<u32>()) {
+            (Some(m), Ok(d)) => format!("{m} {d}, {y}"),
+            _ => iso.to_string(),
+        },
+        [y, m] => month(m).map(|m| format!("{m} {y}")).unwrap_or_else(|| iso.to_string()),
+        _ => iso.to_string(),
+    }
+}
+
+/// Spotify returns "(C) 2023 Label" / "(P) 2023 Label"; show the real symbols.
+pub fn fmt_copyright(kind: &str, text: &str) -> String {
+    let body = text
+        .trim_start_matches("(C)")
+        .trim_start_matches("(P)")
+        .trim_start_matches('©')
+        .trim_start_matches('℗')
+        .trim();
+    let sym = if kind == "P" { '℗' } else { '©' };
+    format!("{sym} {body}")
+}
+
 pub fn fmt_ms(ms: u64) -> String {
     let s = ms / 1000;
     format!("{}:{:02}", s / 60, s % 60)
@@ -1049,4 +1171,23 @@ fn strip_html(s: &str) -> String {
         }
     }
     out.replace("&amp;", "&").replace("&#x27;", "'").replace("&quot;", "\"").replace("&#39;", "'")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_dates() {
+        assert_eq!(fmt_date_long("2023-11-03"), "November 3, 2023");
+        assert_eq!(fmt_date_long("2023-11"), "November 2023");
+        assert_eq!(fmt_date_long("2023"), "2023");
+    }
+
+    #[test]
+    fn copyright_symbols() {
+        assert_eq!(fmt_copyright("C", "(C) 2023 Some Label"), "© 2023 Some Label");
+        assert_eq!(fmt_copyright("P", "(P) 2023 Some Label"), "℗ 2023 Some Label");
+        assert_eq!(fmt_copyright("P", "2020 X"), "℗ 2020 X");
+    }
 }

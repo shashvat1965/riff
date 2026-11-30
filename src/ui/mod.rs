@@ -4,6 +4,7 @@
 mod library;
 mod pages;
 mod player;
+mod skeleton;
 
 use std::sync::Arc;
 

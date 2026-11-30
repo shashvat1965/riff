@@ -31,7 +31,7 @@ icons!(
     "check_circle", "chevron_left", "chevron_right", "clock", "close", "devices", "dots",
     "equalizer", "heart", "heart_filled", "home", "home_filled", "library", "list", "music",
     "next", "now_playing", "pause", "play", "plus", "prev", "queue", "repeat", "repeat_one",
-    "search", "shuffle", "user", "volume", "volume_low", "volume_mute",
+    "search", "shuffle", "user", "verified", "volume", "volume_low", "volume_mute",
 );
 
 impl AssetSource for Assets {
