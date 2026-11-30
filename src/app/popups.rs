@@ -125,32 +125,62 @@ impl Root {
         self._tasks.push(task);
     }
 
-    /// Move playback to `device` (PUT /v1/me/player). Leaving Riff shows it paused.
+    /// Move playback to `device` (PUT /v1/me/player). Spotify answers 204 even
+    /// for a stale device that never takes over, so Riff waits until the device
+    /// list shows the target active before it stops its own audio; otherwise it
+    /// keeps playing and says the device didn't connect.
     pub fn transfer_to(&mut self, device: Device, cx: &mut Context<Self>) {
         let Some(id) = device.id.clone() else { return };
         if device.is_active {
             return;
         }
-        if let Load::Ready(list) = &mut self.devices.list {
-            for d in list.iter_mut() {
-                d.is_active = d.id == device.id;
-            }
-        }
-        self.devices.other_active = !device.is_this_device();
-        if !device.is_this_device() {
-            // The other device takes over; Riff keeps its place but stops.
-            let pos = self.playback.position_ms();
-            self.playback.set_position(pos, false);
-        }
-        cx.notify();
+        let leaving = !device.is_this_device();
+        let name = device.name.clone();
         let api = self.api.clone();
         cx.spawn(async move |this, cx| {
-            if let Err(e) = rt::run(async move { api.transfer_playback(&id).await }).await {
+            let target = id.clone();
+            let api2 = api.clone();
+            if let Err(e) = rt::run(async move { api2.transfer_playback(&target).await }).await {
                 log::warn!("transfer playback: {e:#}");
+                this.update(cx, |this, cx| {
+                    this.play_notice = Some(format!("Couldn't connect to {name}"));
+                    cx.notify();
+                })
+                .ok();
+                return;
             }
-            // Spotify's device list lags a moment behind the transfer.
-            cx.background_executor().timer(Duration::from_millis(1200)).await;
-            this.update(cx, |this, cx| this.refresh_devices(cx)).ok();
+            // Confirm: poll the device list for up to ~6 s.
+            let mut confirmed = false;
+            let mut last = None;
+            for _ in 0..6 {
+                cx.background_executor().timer(Duration::from_millis(1000)).await;
+                let api3 = api.clone();
+                let res = rt::run(async move { api3.devices().await }).await;
+                if let Ok(list) = &res {
+                    confirmed = list.iter().any(|d| d.is_active && d.id.as_deref() == Some(id.as_str()));
+                }
+                last = Some(res);
+                if confirmed {
+                    break;
+                }
+            }
+            this.update(cx, |this, cx| {
+                if let Some(res) = last {
+                    this.apply_devices(res, cx);
+                }
+                if !confirmed {
+                    log::warn!("transfer playback: {name} never became active");
+                    this.play_notice = Some(format!("Couldn't connect to {name}"));
+                } else if leaving {
+                    // The other device took over and our player already
+                    // stopped. Don't send a pause: as a Connect client it would
+                    // pause the session on the new device too.
+                    let pos = this.playback.position_ms();
+                    this.playback.set_position(pos, false);
+                }
+                cx.notify();
+            })
+            .ok();
         })
         .detach();
     }
