@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+core-graphics = "0.24"
+objc = "0.2"
+raw-window-handle = "0.6"
 gpui = { version = "0.2.2", features = ["runtime_shaders"] }
 librespot-core = "0.8.0"
 librespot-playback = { version = "0.8.0", default-features = false, features = ["rodio-backend"] }

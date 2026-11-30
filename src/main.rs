@@ -7,6 +7,7 @@ mod media;
 mod menus;
 mod persist;
 mod rt;
+mod shot;
 mod theme;
 mod ui;
 
@@ -47,7 +48,22 @@ impl AssetSource for Assets {
     }
 }
 
+static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// Log a startup milestone once, with ms since launch (`timing:` lines).
+pub fn mark(label: &str) {
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap();
+    if seen.iter().any(|l| l == label) {
+        return;
+    }
+    seen.push(label.to_string());
+    let ms = START.get().map(|s| s.elapsed().as_millis()).unwrap_or(0);
+    log::info!("timing: {label} at {ms} ms");
+}
+
 fn main() {
+    START.get_or_init(std::time::Instant::now);
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("riff=info,librespot=warn"))
         .init();
     // Start tokio before the UI so backend calls never wait on it.
@@ -56,7 +72,9 @@ fn main() {
     Application::new().with_assets(Assets).run(|cx: &mut App| {
         ui::text_input::bind_keys(cx);
         menus::init(cx);
-        let bounds = Bounds::centered(None, size(px(1400.), px(900.)), cx);
+        let shot = shot::config();
+        let (w, h) = shot.as_ref().map(|s| (s.width, s.height)).unwrap_or((1400., 900.));
+        let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -67,9 +85,19 @@ fn main() {
                 }),
                 window_min_size: Some(size(px(960.), px(600.))),
                 app_id: Some("io.riff.app".into()),
+                // Shot mode: never show or focus; parked off-screen below.
+                show: shot.is_none(),
+                focus: shot.is_none(),
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| app::Root::new(window, cx)),
+            |window, cx| {
+                if shot.is_some() {
+                    if let Err(e) = shot::park_offscreen(window) {
+                        log::error!("shot: park: {e:#}");
+                    }
+                }
+                cx.new(|cx| app::Root::new(window, cx))
+            },
         )
         .expect("open window");
         cx.on_window_closed(|cx| {
@@ -78,6 +106,8 @@ fn main() {
             }
         })
         .detach();
-        cx.activate(true);
+        if shot.is_none() {
+            cx.activate(true);
+        }
     });
 }

@@ -89,6 +89,10 @@ static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Atomic write (temp file + rename). Safe to call from any thread.
 pub fn save(state: &SavedState) {
+    // Headless screenshot runs must never overwrite the user's session.
+    if std::env::var_os("RIFF_SHOT").is_some() {
+        return;
+    }
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = path();
     let tmp = path.with_extension("json.tmp");

@@ -429,6 +429,9 @@ impl Root {
         this.wire_library(window, cx);
         this.init_glue(cx);
         this.start(cx);
+        if let Some(shot) = crate::shot::config() {
+            this.run_shot(shot, window, cx);
+        }
         this
     }
 
@@ -545,7 +548,9 @@ impl Root {
                 match fetched {
                     Ok(snap) => {
                         this.apply_snapshot(&snap);
-                        std::thread::spawn(move || snap.save());
+                        if std::env::var_os("RIFF_SHOT").is_none() {
+                            std::thread::spawn(move || snap.save());
+                        }
                     }
                     Err(err) if matches!(this.library, Load::Loading) => {
                         this.library = Load::Failed(format!("{err:#}"));
@@ -587,7 +592,57 @@ impl Root {
         .detach();
     }
 
+    fn run_shot(&mut self, shot: crate::shot::ShotConfig, window: &mut Window, cx: &mut Context<Self>) {
+        let task = cx.spawn_in(window, async move |this, cx| {
+            // Wait (up to 30 s) for the library so routes like lib:3 resolve.
+            for _ in 0..300 {
+                let ready = this.update(cx, |this, _| matches!(this.library, Load::Ready(_) | Load::Failed(_))).unwrap_or(true);
+                if ready {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+            }
+            if let Some(route) = shot.route.clone() {
+                this.update_in(cx, |this, window, cx| {
+                    let target = match route.split_once(':') {
+                        None if route == "liked" => Some(Route::Liked),
+                        None if route == "search" => Some(Route::Search),
+                        None => Some(Route::Home),
+                        Some(("search", q)) => {
+                            this.navigate(Route::Search, window, cx);
+                            this.set_search_query(q.to_string(), cx);
+                            None
+                        }
+                        Some(("playlist", id)) => Some(Route::Playlist(id.into())),
+                        Some(("album", id)) => Some(Route::Album(id.into())),
+                        Some(("artist", id)) => Some(Route::Artist(id.into())),
+                        Some(("lib", n)) => match &this.library {
+                            Load::Ready(tiles) => n.parse::<usize>().ok().and_then(|n| tiles.get(n)).map(|t| t.route.clone()),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(r) = target {
+                        this.navigate(r, window, cx);
+                    }
+                })
+                .ok();
+            }
+            cx.background_executor().timer(Duration::from_millis(shot.delay_ms)).await;
+            this.update_in(cx, |_, window, cx| {
+                match crate::shot::capture(window, &shot.path) {
+                    Ok(()) => log::info!("shot: wrote {}", shot.path.display()),
+                    Err(e) => log::error!("shot: capture failed: {e:#}"),
+                }
+                cx.quit();
+            })
+            .ok();
+        });
+        self._tasks.push(task);
+    }
+
     fn apply_snapshot(&mut self, snap: &Snapshot) {
+        crate::mark("library ready");
         if snap.me.is_some() {
             self.me = snap.me.clone();
         }
