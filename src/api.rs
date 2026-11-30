@@ -302,10 +302,10 @@ impl Api {
     /// Follow `next` links until exhausted or `cap` items collected.
     /// Fetch every page of an offset-paged endpoint, up to `cap` items. The
     /// first page gives the total; the rest are fetched concurrently.
-    async fn get_all<T: DeserializeOwned>(&self, first: &str, cap: usize) -> Result<Vec<T>> {
+    async fn get_all_raw(&self, first: &str, cap: usize) -> Result<Vec<Value>> {
         use futures::StreamExt as _;
         let first = if first.starts_with("http") { first.to_string() } else { format!("{BASE}{first}") };
-        let page: Paging<T> = self.get(&first).await?;
+        let page: Paging<Value> = self.get(&first).await?;
         let page_len = page.items.len();
         let mut out = page.items;
         let Some(total) = page.total.map(|t| (t as usize).min(cap)) else {
@@ -315,7 +315,7 @@ impl Api {
                 if out.len() >= cap {
                     break;
                 }
-                let p: Paging<T> = self.get(&url).await?;
+                let p: Paging<Value> = self.get(&url).await?;
                 out.extend(p.items);
                 next = p.next;
             }
@@ -347,8 +347,8 @@ impl Api {
                 u.to_string()
             })
             .collect();
-        let pages: Vec<Result<Paging<T>>> = futures::stream::iter(urls)
-            .map(|u| async move { self.get::<Paging<T>>(&u).await })
+        let pages: Vec<Result<Paging<Value>>> = futures::stream::iter(urls)
+            .map(|u| async move { self.get::<Paging<Value>>(&u).await })
             .buffered(4)
             .collect()
             .await;
@@ -356,6 +356,29 @@ impl Api {
             out.extend(p?.items);
         }
         out.truncate(cap);
+        Ok(out)
+    }
+
+    /// Like `get_all_raw`, but skips entries that are null or don't decode
+    /// (Spotify returns null items in saved lists) instead of failing the list.
+    async fn get_all<T: DeserializeOwned>(&self, first: &str, cap: usize) -> Result<Vec<T>> {
+        let raw = self.get_all_raw(first, cap).await?;
+        let mut skipped = 0;
+        let out: Vec<T> = raw
+            .into_iter()
+            .filter(|v| !v.is_null())
+            .filter_map(|v| match serde_json::from_value(v) {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    skipped += 1;
+                    log::debug!("{first}: skipped an item: {e}");
+                    None
+                }
+            })
+            .collect();
+        if skipped > 0 {
+            log::warn!("{first}: skipped {skipped} undecodable items");
+        }
         Ok(out)
     }
 
@@ -380,6 +403,7 @@ impl Api {
         struct Saved {
             album: Album,
         }
+        // (null entries and null albums are skipped by get_all)
         let saved: Vec<Saved> = self.get_all("me/albums?limit=50", 300).await?;
         Ok(saved.into_iter().map(|s| s.album).collect())
     }

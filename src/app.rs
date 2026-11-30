@@ -572,11 +572,11 @@ impl Root {
                     anyhow::Ok(Snapshot {
                         me: me.ok(),
                         playlists: pl?,
-                        albums: al.unwrap_or_default(),
-                        artists: ar.unwrap_or_default(),
-                        recent: recent.unwrap_or_default(),
-                        top_artists: top_artists.unwrap_or_default(),
-                        top_tracks: top_tracks.unwrap_or_default(),
+                        albums: al.unwrap_or_else(|e| { log::warn!("saved albums: {e:#}"); Vec::new() }),
+                        artists: ar.unwrap_or_else(|e| { log::warn!("followed artists: {e:#}"); Vec::new() }),
+                        recent: recent.unwrap_or_else(|e| { log::warn!("recently played: {e:#}"); Vec::new() }),
+                        top_artists: top_artists.unwrap_or_else(|e| { log::warn!("top artists: {e:#}"); Vec::new() }),
+                        top_tracks: top_tracks.unwrap_or_else(|e| { log::warn!("top tracks: {e:#}"); Vec::new() }),
                         liked_count: liked_count.ok(),
                     })
                 }
@@ -1369,6 +1369,9 @@ impl Root {
                     self.play_notice = Some("Can't play this right now".into());
                     self.play_failures += 1;
                     if self.play_failures >= 3 {
+                        // Three tracks in a row failing is not a bad track: Spotify is
+                        // refusing audio keys to librespot players (librespot #1649).
+                        self.play_notice = Some("Spotify is blocking playback in third-party players".into());
                         self.playback.set_position(0, false);
                         cx.notify();
                         return;
