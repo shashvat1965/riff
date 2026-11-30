@@ -60,6 +60,7 @@ impl Root {
             Action::CopyLink(url) => cx.write_to_clipboard(ClipboardItem::new_string(url)),
             Action::OpenUrl(url) => open_url(&url),
             Action::NewPlaylist => self.create_playlist(window, cx),
+            Action::Settings => self.open_settings(window, cx),
             Action::LogOut => self.log_out(cx),
         }
     }
@@ -256,7 +257,7 @@ impl Root {
 }
 
 /// Open a page in the default browser (only logged in headless test runs).
-fn open_url(url: &str) {
+pub(super) fn open_url(url: &str) {
     if in_shot_mode() {
         log::info!("open url (suppressed in RIFF_SHOT): {url}");
     } else {

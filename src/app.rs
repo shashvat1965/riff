@@ -24,6 +24,8 @@ mod glue;
 
 mod popups;
 
+mod settings;
+
 mod script;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -383,6 +385,9 @@ pub struct Root {
     /// The popover an outside click just closed, so the click on its own button doesn't reopen it.
     popup_dismissed: Option<(&'static str, Instant)>,
     pub devices: crate::ui::popup::DevicesUi,
+    pub settings: crate::ui::settings::SettingsUi,
+    /// Starts the audio engine and pumps its events; replacing it restarts playback.
+    engine_task: Option<Task<()>>,
     pub drag: Option<Drag>,
     pub seek_preview: Option<f32>,
     pub seek_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -439,6 +444,8 @@ impl Root {
             popup: None,
             popup_dismissed: None,
             devices: crate::ui::popup::DevicesUi::new(),
+            settings: crate::ui::settings::SettingsUi::new(cx),
+            engine_task: None,
             right_panel: true,
             drag: None,
             seek_preview: None,
@@ -453,9 +460,11 @@ impl Root {
         };
         this.wire_search(window, cx);
         this.wire_library(window, cx);
+        this.wire_settings(window, cx);
         this.init_glue(cx);
         this.start(cx);
         this.start_device_poll(cx);
+        this.maybe_open_settings_on_launch(window, cx);
         if let Some(shot) = crate::shot::config() {
             this.run_shot(shot, window, cx);
         }
@@ -589,7 +598,22 @@ impl Root {
                 this.update(cx, |this, cx| this.load_initial(cx)).ok();
             }
 
-            let http = api.http().clone();
+            this.update(cx, |this, cx| this.start_engine(cx)).ok();
+        });
+        self._tasks.push(boot);
+    }
+
+    /// Start the audio engine (Soloist when it is set up, else librespot) and
+    /// pump its events. Calling it again restarts playback, e.g. after
+    /// Settings installed Soloist: the current track is reloaded on the new engine.
+    pub(crate) fn start_engine(&mut self, cx: &mut Context<Self>) {
+        if let EngineState::Ready(old) = &self.engine {
+            old.shutdown();
+        }
+        self.engine = EngineState::Connecting;
+        let http = self.api.http().clone();
+        // Replacing the task drops the old event pump.
+        self.engine_task = Some(cx.spawn(async move |this, cx| {
             let started = rt::run(async move { Engine::start(http).await }).await;
             match started {
                 Ok((engine, mut events)) => {
@@ -616,8 +640,8 @@ impl Root {
                     .ok();
                 }
             }
-        });
-        self._tasks.push(boot);
+        }));
+        cx.notify();
     }
 
     fn load_initial(&mut self, cx: &mut Context<Self>) {
@@ -1535,7 +1559,7 @@ impl Root {
                         self.play_notice = Some(if on_soloist {
                             "Spotify can't play this right now".into()
                         } else {
-                            "Playback needs Spotify Soloist: run packaging/install-soloist.sh".into()
+                            "Playback needs Spotify Soloist: set it up in Settings (avatar menu)".into()
                         });
                         self.playback.set_position(0, false);
                         cx.notify();

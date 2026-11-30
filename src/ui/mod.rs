@@ -9,6 +9,7 @@ mod player;
 mod queue;
 mod skeleton;
 mod search;
+pub mod settings;
 pub mod text_input;
 
 pub use library::LibraryUi;
@@ -298,6 +299,13 @@ impl Root {
         let ks = &ev.keystroke;
         // While a text field has focus only the focus shortcuts apply; the
         // rest would fire alongside the typed character.
+        if self.settings.open {
+            // The Settings window is modal: Escape closes it, nothing else reaches the app behind.
+            if ks.key == "escape" {
+                self.close_settings(window, cx);
+            }
+            return;
+        }
         let typing = self.search_focus.is_focused(window) || self.lib.input.focus_handle(cx).is_focused(window);
         if typing && !matches!((ks.key.as_str(), ks.modifiers.platform), ("k", true) | ("l", true)) {
             return;
@@ -398,6 +406,7 @@ impl Render for Root {
         });
         let menu = self.render_menu(cx);
         let popup = self.render_popup(window, cx);
+        let settings = self.render_settings(window, cx);
         let bar = self.render_player_bar(cx).into_any_element();
 
         div()
@@ -442,6 +451,7 @@ impl Render for Root {
             .child(bar)
             .children(menu)
             .children(popup)
+            .children(settings)
             .into_any_element()
     }
 }

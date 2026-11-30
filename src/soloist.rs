@@ -43,12 +43,82 @@ pub fn is_installed() -> bool {
 
 /// True once Soloist has a stored Connect session (i.e. it has been paired).
 pub fn is_paired() -> bool {
-    // Soloist persists its session under the data dir; `ws.port` only appears
-    // while running, so pairing is inferred from a non-empty data dir.
-    data_dir()
-        .read_dir()
-        .map(|mut d| d.any(|e| e.as_ref().map(|e| e.file_name() != "ws.port" && e.file_name() != "ws.addr").unwrap_or(false)))
-        .unwrap_or(false)
+    paired_in(&data_dir())
+}
+
+/// Pairing is inferred from a non-empty `settings/` dir under Soloist's data
+/// dir (what packaging/install-soloist.sh checks). Any other file there
+/// (`.device_id`, `cache`, ...) appears on an unpaired first run too.
+pub fn paired_in(data: &std::path::Path) -> bool {
+    data.join("settings").read_dir().map(|mut d| d.next().is_some()).unwrap_or(false)
+}
+
+/// Where Soloist stands, for the Settings window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    NotInstalled,
+    /// The binary is there but there is no API key or no stored session yet.
+    NotPaired,
+    Ready,
+}
+
+pub fn status() -> Status {
+    status_in(&soloist_dir())
+}
+
+pub fn status_in(dir: &std::path::Path) -> Status {
+    if !dir.join("soloist").exists() {
+        Status::NotInstalled
+    } else if dir.join("api_key").exists() && paired_in(&dir.join("data")) {
+        Status::Ready
+    } else {
+        Status::NotPaired
+    }
+}
+
+/// Soloist ships for Apple Silicon Macs only.
+pub fn supported() -> bool {
+    cfg!(all(target_os = "macos", target_arch = "aarch64"))
+}
+
+/// `soloist --version` as `v1.4.0.26`, or None when it can't be run.
+pub async fn version() -> Option<String> {
+    let bin = binary_path();
+    if !bin.exists() {
+        return None;
+    }
+    let out = tokio::time::timeout(
+        Duration::from_secs(10),
+        Command::new(&bin).arg("--version").stdin(Stdio::null()).kill_on_drop(true).output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let text = String::from_utf8_lossy(if out.stdout.is_empty() { &out.stderr } else { &out.stdout }).to_string();
+    Some(crate::settings::short_version(&text)).filter(|v| !v.is_empty())
+}
+
+/// Write a secret (the API key) readable by this user only: the file is
+/// created 0600, never briefly world-readable.
+pub fn write_secret(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?; // a pre-existing file keeps its old mode otherwise
+    }
+    f.write_all(content.as_bytes())
 }
 
 fn read_api_key() -> Result<String> {
@@ -69,11 +139,23 @@ pub struct Soloist {
 /// the Connect device).
 pub static CHILD_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// PID of a `--pair` run in progress, killed on quit like the player.
+static PAIR_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 pub fn kill_running() {
-    let pid = CHILD_PID.swap(0, std::sync::atomic::Ordering::SeqCst);
-    if pid != 0 {
-        let _ = std::process::Command::new("kill").arg(pid.to_string()).status();
+    for pid in [CHILD_PID.swap(0, std::sync::atomic::Ordering::SeqCst), PAIR_PID.swap(0, std::sync::atomic::Ordering::SeqCst)] {
+        if pid != 0 {
+            let _ = std::process::Command::new("kill").arg(pid.to_string()).status();
+        }
     }
+}
+
+/// Stop every Soloist of ours (Riff's own child, a pairing run, leftovers):
+/// it locks its data dir, so a new binary or session can't start before. Blocks
+/// for up to a few seconds; call from a blocking context.
+pub fn stop_all() {
+    kill_running();
+    kill_stale();
 }
 
 /// Kill Soloist processes left over from a crashed Riff (only ours: matched by
@@ -298,13 +380,18 @@ pub async fn pair() -> Result<()> {
         .arg("--pair")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        // Cancelling the pairing (dropping this future) must not leave it listening.
+        .kill_on_drop(true)
         .spawn()
         .context("spawn soloist --pair")?;
+    if let Some(pid) = child.id() {
+        PAIR_PID.store(pid, std::sync::atomic::Ordering::SeqCst);
+    }
     pipe_logs(child.stdout.take(), "soloist/pair");
     pipe_logs(child.stderr.take(), "soloist/pair");
-    let status = tokio::time::timeout(Duration::from_secs(300), child.wait())
-        .await
-        .context("pairing timed out after 5 min")??;
+    let waited = tokio::time::timeout(Duration::from_secs(300), child.wait()).await;
+    PAIR_PID.store(0, std::sync::atomic::Ordering::SeqCst);
+    let status = waited.context("pairing timed out after 5 min")??;
     if !status.success() {
         bail!("soloist pairing failed (status {status})");
     }
@@ -323,22 +410,24 @@ pub fn install(extracted: &std::path::Path, api_key: &str) -> Result<()> {
         extracted.to_path_buf()
     };
     let dst = binary_path();
-    std::fs::copy(&src, &dst).with_context(|| format!("copy {} -> {}", src.display(), dst.display()))?;
+    // Copy next to the target and rename over it: overwriting a signed binary
+    // in place makes macOS kill it on the next launch (stale signature cache),
+    // and a rename also works while the old one is still running.
+    let tmp = dir.join("soloist.new");
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::copy(&src, &tmp).with_context(|| format!("copy {} -> {}", src.display(), tmp.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
     }
-    std::fs::write(key_path(), api_key.trim())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(key_path(), std::fs::Permissions::from_mode(0o600))?;
-    }
+    std::fs::rename(&tmp, &dst).with_context(|| format!("replace {}", dst.display()))?;
+    std::fs::create_dir_all(data_dir())?;
+    write_secret(&key_path(), api_key.trim()).context("save the Soloist API key")?;
     Ok(())
 }
 
-fn find_binary(dir: &std::path::Path) -> Option<PathBuf> {
+pub(crate) fn find_binary(dir: &std::path::Path) -> Option<PathBuf> {
     for entry in std::fs::read_dir(dir).ok()?.flatten() {
         let p = entry.path();
         if p.is_dir() {

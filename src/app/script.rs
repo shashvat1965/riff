@@ -119,6 +119,10 @@ pub async fn run(this: WeakEntity<Root>, cx: &mut AsyncWindowContext, script: Pa
                         Some(root.search_ui.input.clone())
                     } else if root.lib.input.focus_handle(cx).is_focused(window) {
                         Some(root.lib.input.clone())
+                    } else if root.settings.client_input.focus_handle(cx).is_focused(window) {
+                        Some(root.settings.client_input.clone())
+                    } else if root.settings.key_input.focus_handle(cx).is_focused(window) {
+                        Some(root.settings.key_input.clone())
                     } else {
                         None
                     };

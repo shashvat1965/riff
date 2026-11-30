@@ -274,7 +274,12 @@ pub async fn login(http: &reqwest::Client, client_id: &str, scopes: &[&str]) -> 
         *p = Some(PendingLogin { url: url.to_string(), step });
     }
     let _clear = ClearPending;
-    open::that_in_background(url.as_str());
+    if std::env::var_os("RIFF_SHOT").is_some() {
+        // Headless test runs never open a browser; the login screen shows the link.
+        log::info!("login: not opening the browser in a RIFF_SHOT run");
+    } else {
+        open::that_in_background(url.as_str());
+    }
     log::info!("waiting for Spotify login in the browser");
 
     let code = tokio::task::spawn_blocking(move || wait_for_code(listener, step))

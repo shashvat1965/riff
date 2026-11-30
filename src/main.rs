@@ -8,6 +8,7 @@ mod media;
 mod menus;
 mod persist;
 mod rt;
+mod settings;
 mod shot;
 mod soloist;
 mod theme;

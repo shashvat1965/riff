@@ -70,23 +70,34 @@ opening Liked Songs with 3,000+ tracks takes about 0.2 s.
    xattr -dr com.apple.quarantine /Applications/Riff.app
    ```
 
-2. Set up playback (once):
+2. Open Riff. The first launch opens a Spotify consent page in your browser
+   (library access); approve it and you're in.
+
+3. Set up playback (once) in **Settings**. Riff opens it by itself when Soloist
+   isn't set up; you can also reach it any time from the avatar menu (top
+   right) > **Settings**.
+
+   - Paste your **Soloist API key** (it starts with `spak_`; get one from the
+     [dashboard](https://developer.spotify.com/dashboard)) and click
+     **Set up playback**.
+   - Riff downloads Soloist from Spotify's CDN, checks it is signed by Spotify
+     (it refuses anything else) and installs it.
+   - Then it pairs: open the Spotify app on your phone (same Wi-Fi), tap the
+     devices icon and pick **Riff**. You never need the phone again after that.
+     Playback starts working as soon as pairing finishes.
+
+   Prefer the terminal? `packaging/install-soloist.sh` does the same steps:
 
    ```bash
    curl -fsSLO https://raw.githubusercontent.com/shashvat1965/riff/main/packaging/install-soloist.sh
    bash install-soloist.sh
    ```
 
-   The script asks for your Soloist API key, downloads Soloist from Spotify's
-   CDN, checks it is signed by Spotify, and pairs it: open the Spotify app on
-   your phone (same Wi-Fi), tap the devices icon and pick **Riff**. You never
-   need the phone again after that.
-
-3. Open Riff. The first launch opens a Spotify consent page in your browser
-   (library access); approve it and you're in.
+   (Then restart Riff.)
 
 Soloist builds expire 90 days after Spotify builds them. When playback stops
-working, run `install-soloist.sh` again to fetch a fresh build.
+working, open **Settings** and click **Set up playback** again to fetch a fresh
+build (or run `install-soloist.sh` again).
 
 ### Recommended: use your own client ID
 
@@ -97,13 +108,13 @@ slow. Give Riff its own quota in a minute:
 1. In the [Spotify for Developers dashboard](https://developer.spotify.com/dashboard),
    create an app with the redirect URI `http://127.0.0.1:8989/login` and the
    *Web API* enabled.
-2. Copy its **Client ID** and save it for Riff:
+2. Copy its **Client ID** into **Settings** > **Spotify client ID** and click
+   **Save** (the window has a **Copy** button for the redirect URI). Leave it
+   empty to use the shared ID.
+3. Click **Restart** when Settings asks, and approve the login page once.
 
-   ```bash
-   echo YOUR_CLIENT_ID > ~/Library/Application\ Support/riff/client_id
-   ```
-
-3. Restart Riff and approve the login page once.
+(Settings writes the ID to `~/Library/Application Support/riff/client_id`; you
+can also create that file yourself, or set `RIFF_CLIENT_ID`.)
 
 ## How it works
 
@@ -169,7 +180,7 @@ app) is described in [docs/TESTING.md](docs/TESTING.md).
 - Riff isn't notarized; see the Gatekeeper note above.
 - Without your own client ID, the shared one can get rate-limited (requests
   pause and retry automatically). See [above](#recommended-use-your-own-client-id).
-- Soloist has to be re-installed about every 90 days (`install-soloist.sh`).
+- Soloist has to be re-installed about every 90 days (Settings > **Set up playback**, or `install-soloist.sh`).
 - Podcasts and audiobooks aren't supported yet.
 
 ## Disclaimer

@@ -65,6 +65,7 @@ pub enum Action {
     CopyLink(String),
     OpenUrl(String),
     NewPlaylist,
+    Settings,
     LogOut,
 }
 
@@ -139,6 +140,7 @@ pub fn account_entries(name: &str, user_id: Option<&str>) -> Vec<Entry> {
             action: user_id.map(|id| Action::OpenUrl(profile_url(id))),
         },
         Entry::item("Account", Action::OpenUrl(ACCOUNT_URL.into())),
+        Entry::item("Settings", Action::Settings),
         Entry::Divider,
         Entry::item("Log out", Action::LogOut),
     ]
@@ -388,10 +390,11 @@ mod tests {
     #[test]
     fn account_menu_layout() {
         let m = account_entries("Ada", Some("ada1"));
-        assert_eq!(labels(&m), ["[Ada]", "Profile", "Account", "---", "Log out"]);
+        assert_eq!(labels(&m), ["[Ada]", "Profile", "Account", "Settings", "---", "Log out"]);
         assert!(matches!(&m[1], Entry::Item { action: Some(Action::OpenUrl(u)), .. } if u == "https://open.spotify.com/user/ada1"));
         assert!(matches!(&m[2], Entry::Item { action: Some(Action::OpenUrl(u)), .. } if u == ACCOUNT_URL));
-        assert!(matches!(&m[4], Entry::Item { action: Some(Action::LogOut), .. }));
+        assert!(matches!(&m[3], Entry::Item { action: Some(Action::Settings), .. }));
+        assert!(matches!(&m[5], Entry::Item { action: Some(Action::LogOut), .. }));
         // Before the profile has loaded there is nothing to open.
         assert_eq!(labels(&account_entries("You", None))[1], "Profile (disabled)");
     }

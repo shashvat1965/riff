@@ -103,6 +103,8 @@ pub struct TextInput {
     is_selecting: bool,
     focused: bool,
     caret_on: bool,
+    /// Show every character as a bullet (secrets); copy and cut are off.
+    masked: bool,
     _blink: Task<()>,
 }
 
@@ -139,8 +141,35 @@ impl TextInput {
             is_selecting: false,
             focused: false,
             caret_on: true,
+            masked: false,
             _blink: blink,
         }
+    }
+
+    /// A field that shows bullets instead of the text (API keys).
+    pub fn new_masked(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
+        let mut input = Self::new(placeholder, cx);
+        input.masked = true;
+        input
+    }
+
+    pub fn text(&self) -> String {
+        self.content.to_string()
+    }
+
+    /// The text as drawn: the content, or one bullet per character when masked.
+    fn display_text(&self) -> SharedString {
+        if self.masked { mask_text(&self.content).into() } else { self.content.clone() }
+    }
+
+    /// Byte offset in the content -> byte offset in the drawn text.
+    fn to_display(&self, offset: usize) -> usize {
+        if self.masked { masked_offset(&self.content, offset) } else { offset }
+    }
+
+    /// Byte offset in the drawn text -> byte offset in the content.
+    fn from_display(&self, offset: usize) -> usize {
+        if self.masked { unmasked_offset(&self.content, offset) } else { offset }
     }
 
     /// Replace the content programmatically. Does not emit `Change`.
@@ -283,7 +312,7 @@ impl TextInput {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        if !self.selected_range.is_empty() && !self.masked {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
@@ -291,7 +320,7 @@ impl TextInput {
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        if !self.selected_range.is_empty() && !self.masked {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
@@ -364,7 +393,7 @@ impl TextInput {
         let (Some(bounds), Some(line)) = (self.last_bounds.as_ref(), self.last_layout.as_ref()) else {
             return 0;
         };
-        line.closest_index_for_x(position.x - bounds.left() + self.scroll_x).min(self.content.len())
+        self.from_display(line.closest_index_for_x(position.x - bounds.left() + self.scroll_x)).min(self.content.len())
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -417,6 +446,24 @@ impl TextInput {
 }
 
 // ----------------------------------------------------- pure text helpers
+
+const BULLET: char = '\u{2022}';
+
+/// One bullet per character.
+fn mask_text(s: &str) -> String {
+    s.chars().map(|_| BULLET).collect()
+}
+
+/// `offset` (bytes into `s`) as bytes into `mask_text(s)`.
+fn masked_offset(s: &str, offset: usize) -> usize {
+    s.char_indices().take_while(|(i, _)| *i < offset).count() * BULLET.len_utf8()
+}
+
+/// `offset` (bytes into `mask_text(s)`) as bytes into `s`.
+fn unmasked_offset(s: &str, offset: usize) -> usize {
+    let n = offset / BULLET.len_utf8();
+    s.char_indices().nth(n).map(|(i, _)| i).unwrap_or(s.len())
+}
 
 fn prev_grapheme(s: &str, offset: usize) -> usize {
     s.grapheme_indices(true).rev().find_map(|(idx, _)| (idx < offset).then_some(idx)).unwrap_or(0)
@@ -588,8 +635,8 @@ impl EntityInputHandler for TextInput {
         let last_layout = self.last_layout.as_ref()?;
         let range = self.range_from_utf16(&range_utf16);
         Some(Bounds::from_corners(
-            point(bounds.left() + last_layout.x_for_index(range.start) - self.scroll_x, bounds.top()),
-            point(bounds.left() + last_layout.x_for_index(range.end) - self.scroll_x, bounds.bottom()),
+            point(bounds.left() + last_layout.x_for_index(self.to_display(range.start)) - self.scroll_x, bounds.top()),
+            point(bounds.left() + last_layout.x_for_index(self.to_display(range.end)) - self.scroll_x, bounds.bottom()),
         ))
     }
 
@@ -601,7 +648,7 @@ impl EntityInputHandler for TextInput {
     ) -> Option<usize> {
         let bounds = self.last_bounds?;
         let line = self.last_layout.as_ref()?;
-        let utf8_index = line.index_for_x(pt.x - bounds.left() + self.scroll_x)?;
+        let utf8_index = self.from_display(line.index_for_x(pt.x - bounds.left() + self.scroll_x)?);
         Some(self.offset_to_utf16(utf8_index.min(self.content.len())))
     }
 }
@@ -662,9 +709,10 @@ impl Element for TextElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let input = self.input.read(cx);
-        let content = input.content.clone();
-        let selected_range = input.selected_range.clone();
-        let cursor = input.cursor_offset();
+        let content = input.display_text();
+        let selected_range = input.to_display(input.selected_range.start)..input.to_display(input.selected_range.end);
+        let marked = input.marked_range.as_ref().map(|m| input.to_display(m.start)..input.to_display(m.end));
+        let cursor = input.to_display(input.cursor_offset());
         let style = window.text_style();
 
         let (display_text, text_color) = if content.is_empty() {
@@ -681,7 +729,7 @@ impl Element for TextElement {
             underline: None,
             strikethrough: None,
         };
-        let runs = match input.marked_range.as_ref() {
+        let runs = match marked.as_ref() {
             Some(m) if m.end <= display_text.len() => vec![
                 TextRun { len: m.start, ..run.clone() },
                 TextRun {
@@ -857,6 +905,23 @@ mod tests {
         assert_eq!(next_grapheme(s, 0), 3);
         assert_eq!(prev_grapheme(s, 3), 0);
         assert_eq!(prev_grapheme(s, 0), 0);
+    }
+
+    #[test]
+    fn masking_maps_offsets_both_ways() {
+        let s = "spak_é€x"; // 1-, 2- and 3-byte characters
+        let m = mask_text(s);
+        assert_eq!(m.chars().count(), s.chars().count());
+        assert!(m.chars().all(|c| c == '\u{2022}'));
+        // Every char boundary survives a round trip.
+        for (i, _) in s.char_indices().chain(std::iter::once((s.len(), ' '))) {
+            assert_eq!(unmasked_offset(s, masked_offset(s, i)), i);
+        }
+        assert_eq!(masked_offset(s, 0), 0);
+        assert_eq!(masked_offset(s, s.len()), m.len());
+        assert_eq!(unmasked_offset(s, m.len()), s.len());
+        assert_eq!(unmasked_offset("", 0), 0);
+        assert_eq!(mask_text(""), "");
     }
 
     #[test]
