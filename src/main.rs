@@ -105,6 +105,14 @@ fn main() {
         }
     }
     logger.init();
+    // Panics in callbacks from Cocoa abort the process with no message (the
+    // app has no terminal). Log them with a backtrace, and don't orphan Soloist.
+    std::panic::set_hook(Box::new(|info| {
+        let bt = std::backtrace::Backtrace::force_capture();
+        log::error!("PANIC: {info}\n{bt}");
+        eprintln!("PANIC: {info}\n{bt}");
+        soloist::kill_running();
+    }));
     // Soloist probe: spawn Soloist, dump its websocket events, optionally play a
     // track silently, then exit. Used to verify the integration against the real
     // binary.  RIFF_SOLOIST_PROBE=1  [RIFF_PLAY=spotify:track:...]

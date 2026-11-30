@@ -43,5 +43,7 @@ opt-level = 1
 
 [profile.release]
 lto = "thin"
-strip = true
+# keep symbols: crash reports and panic backtraces must be readable
+strip = false
+debug = "line-tables-only"
 codegen-units = 4

@@ -43,7 +43,8 @@ enum Inner {
 impl Engine {
     /// Must run on the tokio runtime.
     pub async fn start(http: reqwest::Client) -> Result<(Arc<Engine>, Events)> {
-        let silent = crate::shot_play_uri().is_some();
+        // Headless test runs (a RIFF_PLAY check or a click script) stay silent.
+        let silent = crate::shot_play_uri().is_some() || std::env::var_os("RIFF_SCRIPT").is_some();
         let force_librespot = std::env::var("RIFF_BACKEND").ok().as_deref() == Some("librespot");
         if soloist::is_installed() && !force_librespot {
             match SoloistBackend::start(silent).await {
@@ -388,7 +389,16 @@ fn translate(v: &Value, st: &Mutex<SolState>, tx: &UnboundedSender<PlayerEvent>,
         "device_changed" | "auth_state" => {
             if let Some(a) = v.get("is_active").and_then(|b| b.as_bool()) {
                 let became_active = a && !s.active;
+                let lost_control = !a && s.active;
                 s.active = a;
+                // Another Spotify app took playback over: show Riff as paused
+                // (and don't mistake what that app plays for our track ending).
+                if lost_control {
+                    if let Some(track_id) = s.current.clone().and_then(|u| SpotifyUri::from_uri(&u).ok()) {
+                        let position_ms = s.now_position();
+                        let _ = tx.send(PlayerEvent::Paused { play_request_id: 0, track_id, position_ms });
+                    }
+                }
                 if became_active {
                     if let Some(vol) = s.want_volume {
                         let _ = cmd.send(serde_json::json!({ "type": "command", "command": "set_volume", "volume": vol }));
@@ -406,7 +416,7 @@ fn translate(v: &Value, st: &Mutex<SolState>, tx: &UnboundedSender<PlayerEvent>,
                 // Riff updates `requested` before loading anything itself, so a
                 // change it caused never matches here.)
                 if let (Some(prev), Some(req)) = (prev, s.requested.clone()) {
-                    if prev == req && u != req && s.pending.is_none() {
+                    if prev == req && u != req && s.pending.is_none() && s.active {
                         if let Some(track_id) = id(&req) {
                             emit(PlayerEvent::EndOfTrack { play_request_id: 0, track_id });
                         }

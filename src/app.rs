@@ -22,6 +22,8 @@ use crate::ui::{LibraryUi, SearchUi};
 
 mod glue;
 
+mod script;
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Route {
     Home,
@@ -732,6 +734,29 @@ impl Root {
     }
 
     fn run_shot(&mut self, shot: crate::shot::ShotConfig, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(script_file) = script::script_path() {
+            let out_dir = shot.path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| ".".into());
+            let task = cx.spawn_in(window, async move |this, cx| {
+                // Wait for the library and the engine so the script sees a ready app.
+                for _ in 0..300 {
+                    let ready = this
+                        .update(cx, |this, _| {
+                            matches!(this.library, Load::Ready(_) | Load::Failed(_))
+                                && !matches!(this.engine, EngineState::Connecting)
+                        })
+                        .unwrap_or(true);
+                    if ready {
+                        break;
+                    }
+                    cx.background_executor().timer(Duration::from_millis(100)).await;
+                }
+                cx.background_executor().timer(Duration::from_millis(800)).await;
+                script::run(this.clone(), cx, script_file, out_dir).await;
+                let _ = this.update(cx, |_, cx| cx.quit());
+            });
+            self._tasks.push(task);
+            return;
+        }
         let task = cx.spawn_in(window, async move |this, cx| {
             // Wait (up to 30 s) for the library so routes like lib:3 resolve.
             for _ in 0..300 {

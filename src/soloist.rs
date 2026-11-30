@@ -131,6 +131,9 @@ impl Soloist {
             .arg(&data)
             .arg("--cache-dir")
             .arg(soloist_dir().join("cache"))
+            // Soloist's cache is unbounded by default; it filled the disk once.
+            .arg("--cache-size")
+            .arg("1024")
             .arg("--ws")
             .arg("127.0.0.1:0") // OS picks a free port; discovered via ws.port
             .stdout(Stdio::piped())

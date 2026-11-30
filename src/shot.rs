@@ -99,3 +99,94 @@ pub fn capture(window: &Window, path: &std::path::Path) -> Result<()> {
     img.save(path)?;
     Ok(())
 }
+
+/// Kinds of synthetic mouse input for UI test scripts.
+#[derive(Clone, Copy, Debug)]
+pub enum MouseKind {
+    Move,
+    LeftDown,
+    LeftUp,
+    LeftDragged,
+    RightDown,
+    RightUp,
+}
+
+/// Native targets for synthetic input: gpui's view and its window, captured
+/// while gpui is borrowed, used after it is released (gpui drops events that
+/// arrive while its app state is borrowed).
+#[derive(Clone, Copy)]
+pub struct InputTarget {
+    view: usize,
+    window: usize,
+}
+
+pub fn input_target(window: &Window) -> Result<InputTarget> {
+    let win = ns_window(window)?;
+    let handle = HasWindowHandle::window_handle(window).map_err(|e| anyhow!("{e:?}"))?;
+    let RawWindowHandle::AppKit(h) = handle.as_raw() else {
+        return Err(anyhow!("not an AppKit window"));
+    };
+    Ok(InputTarget { view: h.ns_view.as_ptr() as usize, window: win as usize })
+}
+
+/// Deliver a native mouse event straight to gpui's view (not the window, so
+/// AppKit never activates the app or touches the user's cursor). `x`/`y` are
+/// window points from the top-left, like the screenshots (halved). Must be
+/// called on the main thread, outside any gpui update.
+pub fn send_mouse(t: InputTarget, kind: MouseKind, x: f64, y: f64, click_count: i64) -> Result<()> {
+    let win = t.window as *mut Object;
+    let gpui_view = t.view as *mut Object;
+    unsafe {
+        let view: *mut Object = msg_send![win, contentView];
+        if view.is_null() {
+            return Err(anyhow!("no content view"));
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct NSRect {
+            origin: NSPoint,
+            size: NSPoint,
+        }
+        let frame: NSRect = msg_send![view, frame];
+        let loc = NSPoint { x, y: frame.size.y - y };
+        let number: isize = msg_send![win, windowNumber];
+        // A synthetic right-mouse NSEvent carries no button number, so gpui
+        // reads it as a left click. Send a control-click instead: AppKit and
+        // gpui both treat ctrl+left as the secondary click.
+        let (ns_type, flags): (u64, u64) = match kind {
+            MouseKind::LeftDown => (1, 0),
+            MouseKind::LeftUp => (2, 0),
+            MouseKind::RightDown => (1, 1 << 18),
+            MouseKind::RightUp => (2, 1 << 18),
+            MouseKind::Move => (5, 0),
+            MouseKind::LeftDragged => (6, 0),
+        };
+        let cls = objc::runtime::Class::get("NSEvent").ok_or_else(|| anyhow!("NSEvent missing"))?;
+        let pinfo: *mut Object = msg_send![objc::runtime::Class::get("NSProcessInfo").unwrap(), processInfo];
+        let uptime: f64 = msg_send![pinfo, systemUptime];
+        let pressure: f32 = if matches!(kind, MouseKind::LeftDown | MouseKind::RightDown | MouseKind::LeftDragged) { 1.0 } else { 0.0 };
+        let event: *mut Object = msg_send![cls,
+            mouseEventWithType: ns_type
+            location: loc
+            modifierFlags: flags
+            timestamp: uptime
+            windowNumber: number
+            context: std::ptr::null::<Object>()
+            eventNumber: 0i64
+            clickCount: click_count
+            pressure: pressure];
+        if event.is_null() {
+            return Err(anyhow!("could not create NSEvent"));
+        }
+        let sel = match kind {
+            MouseKind::LeftDown => objc::sel!(mouseDown:),
+            MouseKind::LeftUp => objc::sel!(mouseUp:),
+            MouseKind::RightDown => objc::sel!(mouseDown:),
+            MouseKind::RightUp => objc::sel!(mouseUp:),
+            MouseKind::Move => objc::sel!(mouseMoved:),
+            MouseKind::LeftDragged => objc::sel!(mouseDragged:),
+        };
+        let _: () = objc::__send_message(gpui_view, sel, (event,)).map_err(|e| anyhow!("{e:?}"))?;
+    }
+    Ok(())
+}
