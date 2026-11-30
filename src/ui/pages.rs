@@ -473,11 +473,8 @@ impl Root {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .w_full()
-                    .min_w_0()
-                    .overflow_hidden()
                     .when(artist, |d| d.text_center())
-                    .child(div().w_full().min_w_0().truncate().text_base().font_weight(FontWeight::BOLD).child(tile.title.clone()))
+                    .child(div().w(px(width - 24.)).truncate().text_base().font_weight(FontWeight::BOLD).child(tile.title.clone()))
                     .child(
                         div()
                             .text_sm()
