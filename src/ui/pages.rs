@@ -657,7 +657,7 @@ impl Root {
         let avail = (self.main_w - 48. - cover_sz - 24. - 24.).max(120.);
         let chars = title.chars().count().max(1) as f32;
         // Heavy 900 weight averages ~0.56em per glyph; fit one line, floor at 32px.
-        let title_size = px((avail / (chars * 0.56)).clamp(32., 96.));
+        let title_size = px((avail / (chars * 0.62)).clamp(32., 96.));
         let playing = self.playback.is_current_context(&route) && self.playback.playing;
         let play_route = route.clone();
 
@@ -673,9 +673,12 @@ impl Root {
                 .flex()
                 .items_center()
                 .gap_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
                 .text_sm()
                 .font_weight(FontWeight::MEDIUM)
-                .child(div().mr_1().child(avatar))
+                .child(div().mr_1().flex_none().child(avatar))
                 .child(
                     div()
                         .id("album-artist-link")
@@ -890,6 +893,7 @@ impl Root {
                             .flex_col()
                             .child(
                                 div()
+                                    .w_full()
                                     .truncate()
                                     .text_base()
                                     .text_color(title_color)
@@ -1039,7 +1043,8 @@ impl Root {
         let t = bar_opacity(offset, BANNER_H - BAR_H - 60.);
 
         // Banner: full-bleed artist image, dark gradient, name bottom-left.
-        let name_size = if artist.name.chars().count() > 18 { px(64.) } else { px(96.) };
+        let name_chars = artist.name.chars().count().max(1) as f32;
+        let name_size = px(((self.main_w - 48.) / (name_chars * 0.62)).clamp(36., 96.));
         let banner = div()
             .relative()
             .h(px(BANNER_H))
