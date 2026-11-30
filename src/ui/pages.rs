@@ -496,6 +496,7 @@ impl Root {
         let src_dbl = source.clone();
         let src_btn = source.clone();
         let track_id = track.id.clone();
+        let menu_track = track.clone();
 
         let mut artist_line = div().truncate().text_sm().text_color(theme::subdued()).flex().gap_0();
         for (i, a) in artists.iter().enumerate() {
@@ -677,6 +678,7 @@ impl Root {
                             .child(fmt_ms(track.duration_ms)),
                     ),
             )
+            .on_mouse_down(gpui::MouseButton::Right, Root::menu_handler(menu_track, cx))
             .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
                 if ev.click_count() >= 2 {
                     this.play_from(&src_dbl, ix, cx);
