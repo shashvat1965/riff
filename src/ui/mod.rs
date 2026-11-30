@@ -341,7 +341,7 @@ pub fn fraction(bounds: gpui::Bounds<Pixels>, x: Pixels) -> f32 {
 }
 
 pub fn cover_img(image: Arc<Image>, size: Pixels, radius: Pixels, round: bool) -> gpui::Img {
-    let i = img(image).size(size).flex_none().object_fit(ObjectFit::Cover);
+    let i = img(image).size(size).flex_none().object_fit(ObjectFit::Cover).bg(gpui::rgb(0x282828));
     if round { i.rounded_full() } else { i.rounded(radius) }
 }
 
