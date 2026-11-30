@@ -1,0 +1,268 @@
+//! OAuth (authorization code + PKCE) against accounts.spotify.com.
+//!
+//! Two tokens are used, the same split spotify_player uses:
+//! - the streaming login (Spotify's desktop client id) hands librespot an
+//!   access token once; librespot then caches its own reusable credentials.
+//! - the Web API token (ncspot's client id, which is in extended quota mode
+//!   and predates the Nov 2024 Web API restrictions) is cached with its
+//!   refresh token and refreshed in place.
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+pub const STREAM_CLIENT_ID: &str = "65b708073fc0480ea92a077233ca87bd";
+pub const WEB_CLIENT_ID: &str = "d420a117a32841c2b3474932e49fb54b";
+const REDIRECT_URI: &str = "http://127.0.0.1:8989/login";
+const AUTHORIZE_URL: &str = "https://accounts.spotify.com/authorize";
+const TOKEN_URL: &str = "https://accounts.spotify.com/api/token";
+
+pub const STREAM_SCOPES: &[&str] = &[
+    "streaming",
+    "user-read-playback-state",
+    "user-modify-playback-state",
+    "user-read-currently-playing",
+    "app-remote-control",
+    "user-personalized",
+];
+
+pub const WEB_SCOPES: &[&str] = &[
+    "user-read-playback-state",
+    "user-modify-playback-state",
+    "user-read-currently-playing",
+    "playlist-read-private",
+    "playlist-read-collaborative",
+    "playlist-modify-private",
+    "playlist-modify-public",
+    "user-follow-modify",
+    "user-follow-read",
+    "user-read-playback-position",
+    "user-top-read",
+    "user-read-recently-played",
+    "user-library-modify",
+    "user-library-read",
+    "user-read-private",
+];
+
+pub fn data_dir() -> PathBuf {
+    let dir = dirs::data_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("riff");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Token {
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    /// Unix seconds.
+    pub expires_at: u64,
+}
+
+impl Token {
+    fn is_fresh(&self) -> bool {
+        now() + 60 < self.expires_at
+    }
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+#[derive(Deserialize)]
+struct TokenResponse {
+    access_token: String,
+    refresh_token: Option<String>,
+    expires_in: u64,
+}
+
+impl TokenResponse {
+    fn into_token(self, previous_refresh: Option<String>) -> Token {
+        Token {
+            access_token: self.access_token,
+            refresh_token: self.refresh_token.or(previous_refresh),
+            expires_at: now() + self.expires_in,
+        }
+    }
+}
+
+/// Web API token with an on-disk cache, refreshed on demand.
+pub struct TokenStore {
+    client_id: &'static str,
+    scopes: &'static [&'static str],
+    path: PathBuf,
+    token: tokio::sync::Mutex<Option<Token>>,
+    http: reqwest::Client,
+}
+
+impl TokenStore {
+    pub fn new(client_id: &'static str, scopes: &'static [&'static str], http: reqwest::Client) -> Self {
+        let path = data_dir().join(format!("{client_id}_token.json"));
+        let cached = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Token>(&b).ok());
+        Self {
+            client_id,
+            scopes,
+            path,
+            token: tokio::sync::Mutex::new(cached),
+            http,
+        }
+    }
+
+    pub async fn access_token(&self) -> Result<String> {
+        let mut guard = self.token.lock().await;
+        if let Some(tok) = guard.as_ref() {
+            if tok.is_fresh() {
+                return Ok(tok.access_token.clone());
+            }
+            if let Some(refresh) = tok.refresh_token.clone() {
+                match refresh_token(&self.http, self.client_id, &refresh).await {
+                    Ok(new) => {
+                        self.save(&new);
+                        let access = new.access_token.clone();
+                        *guard = Some(new);
+                        return Ok(access);
+                    }
+                    Err(err) => log::warn!("token refresh failed, re-authenticating: {err:#}"),
+                }
+            }
+        }
+        let new = login(&self.http, self.client_id, self.scopes).await?;
+        self.save(&new);
+        let access = new.access_token.clone();
+        *guard = Some(new);
+        Ok(access)
+    }
+
+    /// Force a refresh on the next call (used after a 401).
+    pub async fn invalidate(&self) {
+        if let Some(tok) = self.token.lock().await.as_mut() {
+            tok.expires_at = 0;
+        }
+    }
+
+    fn save(&self, token: &Token) {
+        if let Ok(bytes) = serde_json::to_vec_pretty(token) {
+            let _ = std::fs::write(&self.path, bytes);
+        }
+    }
+}
+
+async fn refresh_token(http: &reqwest::Client, client_id: &str, refresh: &str) -> Result<Token> {
+    let resp: TokenResponse = http
+        .post(TOKEN_URL)
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh),
+            ("client_id", client_id),
+        ])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    Ok(resp.into_token(Some(refresh.to_string())))
+}
+
+/// Interactive PKCE login: opens the browser and waits for the redirect.
+pub async fn login(http: &reqwest::Client, client_id: &str, scopes: &[&str]) -> Result<Token> {
+    let verifier = random_url_safe(32);
+    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(Sha256::digest(verifier.as_bytes()));
+    let state = random_url_safe(16);
+    let scope = scopes.join(" ");
+    let url = url::Url::parse_with_params(
+        AUTHORIZE_URL,
+        &[
+            ("response_type", "code"),
+            ("client_id", client_id),
+            ("redirect_uri", REDIRECT_URI),
+            ("scope", scope.as_str()),
+            ("code_challenge_method", "S256"),
+            ("code_challenge", challenge.as_str()),
+            ("state", state.as_str()),
+        ],
+    )?;
+
+    let listener = TcpListener::bind("127.0.0.1:8989").context("bind OAuth callback on 8989")?;
+    open::that_in_background(url.as_str());
+    log::info!("waiting for Spotify login in the browser");
+
+    let code = tokio::task::spawn_blocking(move || wait_for_code(listener))
+        .await??;
+
+    let resp: TokenResponse = http
+        .post(TOKEN_URL)
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("redirect_uri", REDIRECT_URI),
+            ("client_id", client_id),
+            ("code_verifier", verifier.as_str()),
+        ])
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await?
+        .error_for_status()
+        .context("token exchange failed")?
+        .json()
+        .await?;
+    Ok(resp.into_token(None))
+}
+
+/// Accept connections until one carries `?code=` (browsers also prefetch
+/// /favicon.ico, which must be ignored).
+fn wait_for_code(listener: TcpListener) -> Result<String> {
+    for stream in listener.incoming() {
+        let Ok(mut stream) = stream else { continue };
+        let mut line = String::new();
+        if BufReader::new(&stream).read_line(&mut line).is_err() {
+            continue;
+        }
+        let target = line.split_whitespace().nth(1).unwrap_or_default();
+        let Ok(url) = url::Url::parse(&format!("http://localhost{target}")) else {
+            continue;
+        };
+        if let Some((_, err)) = url.query_pairs().find(|(k, _)| k == "error") {
+            respond(&mut stream, "200 OK", "Login was cancelled. You can close this tab.");
+            bail!("login refused: {err}");
+        }
+        if let Some((_, code)) = url.query_pairs().find(|(k, _)| k == "code") {
+            respond(
+                &mut stream,
+                "200 OK",
+                "<html><body style=\"background:#121212;color:#fff;font-family:-apple-system;display:flex;align-items:center;justify-content:center;height:100vh\"><h2>Riff is connected. You can close this tab.</h2></body></html>",
+            );
+            return Ok(code.into_owned());
+        }
+        respond(&mut stream, "404 Not Found", "");
+    }
+    bail!("OAuth listener closed")
+}
+
+fn respond(stream: &mut std::net::TcpStream, status: &str, body: &str) {
+    let _ = stream.write_all(
+        format!(
+            "HTTP/1.1 {status}\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .as_bytes(),
+    );
+}
+
+fn random_url_safe(n: usize) -> String {
+    let mut bytes = vec![0u8; n];
+    rand::fill(bytes.as_mut_slice());
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}

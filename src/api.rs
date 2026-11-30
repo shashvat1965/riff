@@ -1,0 +1,433 @@
+//! Spotify Web API client: the handful of endpoints the UI needs, with
+//! hand-written models (only the fields we render).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+use crate::auth::{TokenStore, WEB_CLIENT_ID, WEB_SCOPES};
+
+const BASE: &str = "https://api.spotify.com/v1/";
+
+#[derive(Clone, Debug, Deserialize, Default)]
+pub struct Image {
+    pub url: String,
+    #[serde(default)]
+    pub width: Option<u32>,
+}
+
+#[derive(Clone, Debug, Deserialize, Default)]
+pub struct ArtistRef {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Default)]
+pub struct AlbumRef {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub images: Vec<Image>,
+    #[serde(default)]
+    pub release_date: Option<String>,
+    #[serde(default)]
+    pub album_type: Option<String>,
+    #[serde(default)]
+    pub artists: Vec<ArtistRef>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Track {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub uri: String,
+    pub name: String,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub artists: Vec<ArtistRef>,
+    #[serde(default)]
+    pub album: Option<AlbumRef>,
+    #[serde(default)]
+    pub explicit: bool,
+    /// Not from the API: when the track was added to the playlist/library.
+    #[serde(skip)]
+    pub added_at: Option<String>,
+}
+
+impl Track {
+    pub fn artist_names(&self) -> String {
+        self.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")
+    }
+    pub fn image(&self, min_width: u32) -> Option<String> {
+        self.album.as_ref().and_then(|a| pick_image(&a.images, min_width))
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Default)]
+pub struct Owner {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Default)]
+pub struct Count {
+    #[serde(default)]
+    pub total: Option<u32>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Playlist {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub images: Option<Vec<Image>>,
+    #[serde(default)]
+    pub owner: Owner,
+    #[serde(default)]
+    pub tracks: Option<Count>,
+    #[serde(default)]
+    pub items: Option<Count>,
+    #[serde(default)]
+    pub followers: Option<Count>,
+}
+
+impl Playlist {
+    pub fn total(&self) -> Option<u32> {
+        self.tracks.as_ref().and_then(|c| c.total).or(self.items.as_ref().and_then(|c| c.total))
+    }
+    pub fn image(&self, min_width: u32) -> Option<String> {
+        self.images.as_ref().and_then(|i| pick_image(i, min_width))
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Artist {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub images: Vec<Image>,
+    #[serde(default)]
+    pub followers: Option<Count>,
+    #[serde(default)]
+    pub genres: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Album {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub images: Vec<Image>,
+    #[serde(default)]
+    pub artists: Vec<ArtistRef>,
+    #[serde(default)]
+    pub release_date: Option<String>,
+    #[serde(default)]
+    pub album_type: Option<String>,
+    #[serde(default)]
+    pub total_tracks: Option<u32>,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+impl Album {
+    pub fn as_ref(&self) -> AlbumRef {
+        AlbumRef {
+            id: Some(self.id.clone()),
+            name: self.name.clone(),
+            images: self.images.clone(),
+            release_date: self.release_date.clone(),
+            album_type: self.album_type.clone(),
+            artists: self.artists.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct User {
+    pub id: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub images: Vec<Image>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Paging<T> {
+    pub items: Vec<T>,
+    #[serde(default)]
+    pub next: Option<String>,
+    #[serde(default)]
+    pub total: Option<u32>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct SearchResults {
+    pub tracks: Vec<Track>,
+    pub artists: Vec<Artist>,
+    pub albums: Vec<Album>,
+    pub playlists: Vec<Playlist>,
+}
+
+/// Smallest image at least `min_width` wide (falls back to the largest).
+pub fn pick_image(images: &[Image], min_width: u32) -> Option<String> {
+    let mut sorted: Vec<&Image> = images.iter().collect();
+    sorted.sort_by_key(|i| i.width.unwrap_or(640));
+    sorted
+        .iter()
+        .find(|i| i.width.unwrap_or(640) >= min_width)
+        .or(sorted.last())
+        .map(|i| i.url.clone())
+}
+
+#[derive(Clone)]
+pub struct Api {
+    http: reqwest::Client,
+    tokens: Arc<TokenStore>,
+}
+
+impl Api {
+    pub fn new() -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .build()
+            .expect("http client");
+        let tokens = Arc::new(TokenStore::new(WEB_CLIENT_ID, WEB_SCOPES, http.clone()));
+        Self { http, tokens }
+    }
+
+    pub fn http(&self) -> &reqwest::Client {
+        &self.http
+    }
+
+    pub async fn ensure_login(&self) -> Result<()> {
+        self.tokens.access_token().await.map(|_| ())
+    }
+
+    async fn send(&self, method: reqwest::Method, url: &str) -> Result<reqwest::Response> {
+        let url = if url.starts_with("http") { url.to_string() } else { format!("{BASE}{url}") };
+        for attempt in 0..3 {
+            let token = self.tokens.access_token().await?;
+            let resp = self
+                .http
+                .request(method.clone(), &url)
+                .bearer_auth(token)
+                .header("content-length", "0")
+                .send()
+                .await?;
+            match resp.status().as_u16() {
+                401 if attempt == 0 => self.tokens.invalidate().await,
+                429 => {
+                    let wait = resp
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(2)
+                        .min(10);
+                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                }
+                _ => {
+                    if !resp.status().is_success() {
+                        let status = resp.status();
+                        let body = resp.text().await.unwrap_or_default();
+                        return Err(anyhow!("{method} {url} -> {status}: {body}"));
+                    }
+                    return Ok(resp);
+                }
+            }
+        }
+        Err(anyhow!("{method} {url}: gave up after retries"))
+    }
+
+    async fn get<T: DeserializeOwned>(&self, url: &str) -> Result<T> {
+        let resp = self.send(reqwest::Method::GET, url).await?;
+        let bytes = resp.bytes().await?;
+        serde_json::from_slice(&bytes).with_context(|| format!("decode {url}"))
+    }
+
+    /// Follow `next` links until exhausted or `cap` items collected.
+    async fn get_all<T: DeserializeOwned>(&self, first: &str, cap: usize) -> Result<Vec<T>> {
+        let mut out = Vec::new();
+        let mut next = Some(first.to_string());
+        while let Some(url) = next {
+            let page: Paging<T> = self.get(&url).await?;
+            out.extend(page.items);
+            next = page.next;
+            if out.len() >= cap {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn me(&self) -> Result<User> {
+        self.get("me").await
+    }
+
+    pub async fn my_playlists(&self) -> Result<Vec<Playlist>> {
+        // Spotify sometimes returns null entries here.
+        let raw: Vec<Value> = self.get_all("me/playlists?limit=50", 500).await?;
+        Ok(raw.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect())
+    }
+
+    pub async fn saved_albums(&self) -> Result<Vec<Album>> {
+        #[derive(Deserialize)]
+        struct Saved {
+            album: Album,
+        }
+        let saved: Vec<Saved> = self.get_all("me/albums?limit=50", 300).await?;
+        Ok(saved.into_iter().map(|s| s.album).collect())
+    }
+
+    pub async fn followed_artists(&self) -> Result<Vec<Artist>> {
+        #[derive(Deserialize)]
+        struct Wrap {
+            artists: Paging<Artist>,
+        }
+        let w: Wrap = self.get("me/following?type=artist&limit=50").await?;
+        Ok(w.artists.items)
+    }
+
+    pub async fn liked_tracks(&self) -> Result<Vec<Track>> {
+        let raw: Vec<Value> = self.get_all("me/tracks?limit=50", 2000).await?;
+        Ok(raw.into_iter().filter_map(parse_item).collect())
+    }
+
+    pub async fn playlist(&self, id: &str) -> Result<(Playlist, Vec<Track>)> {
+        let pl: Playlist = self
+            .get(&format!("playlists/{id}?fields=id,name,description,images,owner,followers,tracks.total"))
+            .await?;
+        let raw: Vec<Value> = match self
+            .get_all(&format!("playlists/{id}/tracks?limit=100"), 3000)
+            .await
+        {
+            Ok(v) => v,
+            // Newer API naming.
+            Err(_) => self.get_all(&format!("playlists/{id}/items?limit=100"), 3000).await?,
+        };
+        Ok((pl, raw.into_iter().filter_map(parse_item).collect()))
+    }
+
+    pub async fn album(&self, id: &str) -> Result<(Album, Vec<Track>)> {
+        #[derive(Deserialize)]
+        struct Full {
+            #[serde(flatten)]
+            album: Album,
+            tracks: Paging<Value>,
+        }
+        let full: Full = self.get(&format!("albums/{id}")).await?;
+        let album_ref = full.album.as_ref();
+        let mut items = full.tracks.items;
+        if let Some(next) = full.tracks.next {
+            items.extend(self.get_all::<Value>(&next, 500).await.unwrap_or_default());
+        }
+        let tracks = items
+            .into_iter()
+            .filter_map(|v| serde_json::from_value::<Track>(v).ok())
+            .map(|mut t| {
+                t.album = Some(album_ref.clone());
+                t
+            })
+            .collect();
+        Ok((full.album, tracks))
+    }
+
+    pub async fn artist(&self, id: &str) -> Result<(Artist, Vec<Track>, Vec<Album>)> {
+        #[derive(Deserialize)]
+        struct Top {
+            tracks: Vec<Track>,
+        }
+        let artist: Artist = self.get(&format!("artists/{id}")).await?;
+        let top: Vec<Track> = self
+            .get::<Top>(&format!("artists/{id}/top-tracks?market=from_token"))
+            .await
+            .map(|t| t.tracks)
+            .unwrap_or_default();
+        let albums: Vec<Album> = self
+            .get::<Paging<Album>>(&format!("artists/{id}/albums?include_groups=album,single&limit=30"))
+            .await
+            .map(|p| p.items)
+            .unwrap_or_default();
+        Ok((artist, top, albums))
+    }
+
+    pub async fn recently_played(&self) -> Result<Vec<Track>> {
+        let raw: Paging<Value> = self.get("me/player/recently-played?limit=50").await?;
+        Ok(raw.items.into_iter().filter_map(parse_item).collect())
+    }
+
+    pub async fn top_artists(&self) -> Result<Vec<Artist>> {
+        Ok(self.get::<Paging<Artist>>("me/top/artists?limit=20&time_range=short_term").await?.items)
+    }
+
+    pub async fn top_tracks(&self) -> Result<Vec<Track>> {
+        Ok(self.get::<Paging<Track>>("me/top/tracks?limit=50&time_range=medium_term").await?.items)
+    }
+
+    pub async fn search(&self, q: &str) -> Result<SearchResults> {
+        #[derive(Deserialize, Default)]
+        struct Raw {
+            #[serde(default)]
+            tracks: Option<Paging<Value>>,
+            #[serde(default)]
+            artists: Option<Paging<Value>>,
+            #[serde(default)]
+            albums: Option<Paging<Value>>,
+            #[serde(default)]
+            playlists: Option<Paging<Value>>,
+        }
+        fn items<T: DeserializeOwned>(p: Option<Paging<Value>>) -> Vec<T> {
+            p.map(|p| p.items.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect())
+                .unwrap_or_default()
+        }
+        let url = url::Url::parse_with_params(
+            &format!("{BASE}search"),
+            &[("q", q), ("type", "track,artist,album,playlist"), ("limit", "10")],
+        )?;
+        let raw: Raw = self.get(url.as_str()).await?;
+        Ok(SearchResults {
+            tracks: items(raw.tracks),
+            artists: items(raw.artists),
+            albums: items(raw.albums),
+            playlists: items(raw.playlists),
+        })
+    }
+
+    pub async fn set_saved(&self, track_id: &str, saved: bool) -> Result<()> {
+        let method = if saved { reqwest::Method::PUT } else { reqwest::Method::DELETE };
+        self.send(method, &format!("me/tracks?ids={track_id}")).await?;
+        Ok(())
+    }
+
+    pub async fn image_bytes(&self, url: &str) -> Result<Vec<u8>> {
+        Ok(self.http.get(url).send().await?.error_for_status()?.bytes().await?.to_vec())
+    }
+}
+
+/// Playlist / library items wrap the track (`track`, or `item` in newer API
+/// responses) with `added_at`; episodes and local files are skipped.
+fn parse_item(v: Value) -> Option<Track> {
+    let added_at = v.get("added_at").and_then(|a| a.as_str()).map(str::to_string);
+    let inner = v.get("track").or_else(|| v.get("item")).cloned()?;
+    if inner.get("type").and_then(|t| t.as_str()) == Some("episode") {
+        return None;
+    }
+    if inner.get("is_local").and_then(|l| l.as_bool()) == Some(true) {
+        return None;
+    }
+    let mut track: Track = serde_json::from_value(inner).ok()?;
+    track.added_at = added_at;
+    Some(track)
+}

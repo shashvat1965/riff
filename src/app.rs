@@ -1,0 +1,1052 @@
+//! Root view state: navigation, loaded data, and the playback queue.
+//! Rendering lives in `ui/`.
+
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::{AppContext as _, 
+    App, Bounds, Context, Entity, FocusHandle, Image, ListAlignment, ListState, Pixels,
+    SharedString, Task, Window, px,
+};
+use librespot_playback::player::PlayerEvent;
+use rand::seq::SliceRandom;
+
+use crate::api::{Album, Api, Artist, Playlist, SearchResults, Track, User, pick_image};
+use crate::engine::Engine;
+use crate::images::Images;
+use crate::rt;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Route {
+    Home,
+    Search,
+    Liked,
+    Playlist(String),
+    Album(String),
+    Artist(String),
+}
+
+impl Route {
+    /// Key for routes that are a playable list of tracks.
+    pub fn collection_key(&self) -> Option<String> {
+        match self {
+            Route::Liked => Some("liked".into()),
+            Route::Playlist(id) => Some(format!("playlist:{id}")),
+            Route::Album(id) => Some(format!("album:{id}")),
+            _ => None,
+        }
+    }
+}
+
+pub enum Load<T> {
+    Loading,
+    Ready(T),
+    Failed(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TileKind {
+    Liked,
+    Playlist,
+    Album,
+    Artist,
+}
+
+#[derive(Clone)]
+pub struct Tile {
+    pub title: SharedString,
+    pub subtitle: SharedString,
+    pub image: Option<String>,
+    pub route: Route,
+    pub kind: TileKind,
+}
+
+impl Tile {
+    pub fn playlist(p: &Playlist) -> Self {
+        let owner = p.owner.display_name.clone().unwrap_or_else(|| p.owner.id.clone());
+        Tile {
+            title: p.name.clone().into(),
+            subtitle: format!("Playlist • {owner}").into(),
+            image: p.image(300),
+            route: Route::Playlist(p.id.clone()),
+            kind: TileKind::Playlist,
+        }
+    }
+    pub fn album(a: &Album) -> Self {
+        let artist = a.artists.first().map(|a| a.name.clone()).unwrap_or_default();
+        let year = a.release_date.as_deref().map(|d| d.get(..4).unwrap_or(d)).unwrap_or("");
+        Tile {
+            title: a.name.clone().into(),
+            subtitle: format!("{year} • {artist}").trim_start_matches(" • ").to_string().into(),
+            image: pick_image(&a.images, 300),
+            route: Route::Album(a.id.clone()),
+            kind: TileKind::Album,
+        }
+    }
+    pub fn artist(a: &Artist) -> Self {
+        Tile {
+            title: a.name.clone().into(),
+            subtitle: "Artist".into(),
+            image: pick_image(&a.images, 300),
+            route: Route::Artist(a.id.clone()),
+            kind: TileKind::Artist,
+        }
+    }
+    pub fn liked(count: Option<usize>) -> Self {
+        Tile {
+            title: "Liked Songs".into(),
+            subtitle: match count {
+                Some(n) => format!("Playlist • {n} songs").into(),
+                None => "Playlist".into(),
+            },
+            image: None,
+            route: Route::Liked,
+            kind: TileKind::Liked,
+        }
+    }
+}
+
+pub struct Collection {
+    pub route: Route,
+    pub kind_label: SharedString,
+    pub title: SharedString,
+    pub description: Option<SharedString>,
+    pub owner_line: SharedString,
+    pub image: Option<String>,
+    pub tracks: Vec<Track>,
+    pub show_album_column: bool,
+    pub list: ListState,
+}
+
+impl Collection {
+    pub fn total_ms(&self) -> u64 {
+        self.tracks.iter().map(|t| t.duration_ms).sum()
+    }
+}
+
+pub struct ArtistPage {
+    pub artist: Artist,
+    pub top: Vec<Track>,
+    pub albums: Vec<Album>,
+}
+
+pub struct HomeData {
+    pub shortcuts: Vec<Tile>,
+    pub recent: Vec<Tile>,
+    pub top_artists: Vec<Tile>,
+    pub top_tracks: Vec<Track>,
+    pub your_playlists: Vec<Tile>,
+    pub saved_albums: Vec<Tile>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Repeat {
+    Off,
+    Context,
+    Track,
+}
+
+pub struct Playback {
+    pub queue: Vec<Track>,
+    pub order: Vec<usize>,
+    pub pos: Option<usize>,
+    pub context: Option<(Route, SharedString)>,
+    pub shuffle: bool,
+    pub repeat: Repeat,
+    pub playing: bool,
+    position_ms: u64,
+    anchor: Option<Instant>,
+    pub volume: f32,
+    pub muted_from: Option<f32>,
+}
+
+impl Playback {
+    pub fn current(&self) -> Option<&Track> {
+        self.pos.and_then(|p| self.order.get(p)).and_then(|&i| self.queue.get(i))
+    }
+    pub fn next_track(&self) -> Option<&Track> {
+        let p = self.pos?;
+        let n = if p + 1 < self.order.len() {
+            p + 1
+        } else if self.repeat == Repeat::Context {
+            0
+        } else {
+            return None;
+        };
+        self.queue.get(self.order[n])
+    }
+    pub fn position_ms(&self) -> u64 {
+        let base = self.position_ms
+            + self.anchor.map(|a| a.elapsed().as_millis() as u64).unwrap_or(0);
+        let dur = self.current().map(|t| t.duration_ms).unwrap_or(0);
+        if dur > 0 { base.min(dur) } else { base }
+    }
+    fn set_position(&mut self, ms: u64, playing: bool) {
+        self.position_ms = ms;
+        self.playing = playing;
+        self.anchor = playing.then(Instant::now);
+    }
+    pub fn is_current_context(&self, route: &Route) -> bool {
+        self.context.as_ref().is_some_and(|(r, _)| r == route)
+    }
+}
+
+pub enum EngineState {
+    Connecting,
+    Ready(Arc<Engine>),
+    Failed(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Drag {
+    Seek,
+    Volume,
+}
+
+pub struct Root {
+    pub api: Api,
+    pub engine: EngineState,
+    pub images: Entity<Images>,
+    pub history: Vec<Route>,
+    pub hist_idx: usize,
+    pub me: Option<User>,
+    pub web_error: Option<String>,
+    pub library: Load<Vec<Tile>>,
+    pub lib_filter: Option<TileKind>,
+    pub liked_ids: HashSet<String>,
+    pub home: Load<HomeData>,
+    pub collections: HashMap<String, Load<Collection>>,
+    pub artists: HashMap<String, Load<ArtistPage>>,
+    pub search_query: String,
+    pub search: Option<Load<SearchResults>>,
+    search_seq: u64,
+    pub search_focus: FocusHandle,
+    pub root_focus: FocusHandle,
+    pub playback: Playback,
+    pub right_panel: bool,
+    pub drag: Option<Drag>,
+    pub seek_preview: Option<f32>,
+    pub seek_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub volume_bounds: Rc<Cell<Bounds<Pixels>>>,
+    _tasks: Vec<Task<()>>,
+}
+
+impl Root {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let api = Api::new();
+        let images = cx.new(|_| Images::new(api.clone()));
+        cx.observe(&images, |_, _, cx| cx.notify()).detach();
+        let root_focus = cx.focus_handle();
+        window.focus(&root_focus);
+
+        let mut this = Self {
+            api,
+            engine: EngineState::Connecting,
+            images,
+            history: vec![Route::Home],
+            hist_idx: 0,
+            me: None,
+            web_error: None,
+            library: Load::Loading,
+            lib_filter: None,
+            liked_ids: HashSet::new(),
+            home: Load::Loading,
+            collections: HashMap::new(),
+            artists: HashMap::new(),
+            search_query: String::new(),
+            search: None,
+            search_seq: 0,
+            search_focus: cx.focus_handle(),
+            root_focus,
+            playback: Playback {
+                queue: Vec::new(),
+                order: Vec::new(),
+                pos: None,
+                context: None,
+                shuffle: false,
+                repeat: Repeat::Off,
+                playing: false,
+                position_ms: 0,
+                anchor: None,
+                volume: 0.7,
+                muted_from: None,
+            },
+            right_panel: true,
+            drag: None,
+            seek_preview: None,
+            seek_bounds: Rc::new(Cell::new(Bounds::default())),
+            volume_bounds: Rc::new(Cell::new(Bounds::default())),
+            _tasks: Vec::new(),
+        };
+        this.start(cx);
+        this
+    }
+
+    fn start(&mut self, cx: &mut Context<Self>) {
+        // Progress ticker: repaint while playing.
+        let ticker = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(250)).await;
+                let alive = this
+                    .update(cx, |this, cx| {
+                        if this.playback.playing {
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        });
+        self._tasks.push(ticker);
+
+        // Web API login first (it may open the browser), then the audio
+        // engine, so the two OAuth callbacks never race for the port.
+        let api = self.api.clone();
+        let boot = cx.spawn(async move |this, cx| {
+            let login = rt::run({
+                let api = api.clone();
+                async move { api.ensure_login().await }
+            })
+            .await;
+            if let Err(err) = login {
+                this.update(cx, |this, cx| {
+                    this.web_error = Some(format!("{err:#}"));
+                    this.library = Load::Failed(format!("{err:#}"));
+                    this.home = Load::Failed(format!("{err:#}"));
+                    cx.notify();
+                })
+                .ok();
+            } else {
+                this.update(cx, |this, cx| this.load_initial(cx)).ok();
+            }
+
+            let http = api.http().clone();
+            let started = rt::run(async move { Engine::start(http).await }).await;
+            match started {
+                Ok((engine, mut events)) => {
+                    this.update(cx, |this, cx| {
+                        engine.set_volume(this.playback.volume);
+                        this.engine = EngineState::Ready(engine);
+                        cx.notify();
+                    })
+                    .ok();
+                    while let Some(ev) = events.recv().await {
+                        if this.update(cx, |this, cx| this.on_player_event(ev, cx)).is_err() {
+                            break;
+                        }
+                    }
+                }
+                Err(err) => {
+                    log::error!("engine: {err:#}");
+                    this.update(cx, |this, cx| {
+                        this.engine = EngineState::Failed(format!("{err:#}"));
+                        cx.notify();
+                    })
+                    .ok();
+                }
+            }
+        });
+        self._tasks.push(boot);
+    }
+
+    fn load_initial(&mut self, cx: &mut Context<Self>) {
+        let api = self.api.clone();
+        cx.spawn(async move |this, cx| {
+            let me = rt::run({
+                let api = api.clone();
+                async move { api.me().await }
+            })
+            .await;
+            this.update(cx, |this, cx| {
+                this.me = me.ok();
+                cx.notify();
+            })
+            .ok();
+
+            let lib = rt::run({
+                let api = api.clone();
+                async move {
+                    let (pl, al, ar, liked) = tokio::join!(
+                        api.my_playlists(),
+                        api.saved_albums(),
+                        api.followed_artists(),
+                        api.liked_tracks()
+                    );
+                    anyhow::Ok((pl?, al.unwrap_or_default(), ar.unwrap_or_default(), liked.unwrap_or_default()))
+                }
+            })
+            .await;
+            let home = rt::run({
+                let api = api.clone();
+                async move {
+                    let (recent, top_artists, top_tracks) =
+                        tokio::join!(api.recently_played(), api.top_artists(), api.top_tracks());
+                    anyhow::Ok((
+                        recent.unwrap_or_default(),
+                        top_artists.unwrap_or_default(),
+                        top_tracks.unwrap_or_default(),
+                    ))
+                }
+            })
+            .await;
+
+            this.update(cx, |this, cx| {
+                match lib {
+                    Ok((playlists, albums, artists, liked)) => {
+                        this.liked_ids = liked.iter().filter_map(|t| t.id.clone()).collect();
+                        let mut tiles = vec![Tile::liked(Some(liked.len()))];
+                        tiles.extend(playlists.iter().map(Tile::playlist));
+                        tiles.extend(albums.iter().map(Tile::album));
+                        tiles.extend(artists.iter().map(Tile::artist));
+                        this.collections.insert(
+                            "liked".into(),
+                            Load::Ready(this.make_collection(
+                                Route::Liked,
+                                "Playlist",
+                                "Liked Songs".into(),
+                                None,
+                                this.me_name(),
+                                None,
+                                liked,
+                                true,
+                            )),
+                        );
+                        let home = match home {
+                            Ok((recent, top_artists, top_tracks)) => {
+                                build_home(&tiles, &albums, recent, top_artists, top_tracks)
+                            }
+                            Err(_) => build_home(&tiles, &albums, vec![], vec![], vec![]),
+                        };
+                        this.home = Load::Ready(home);
+                        this.library = Load::Ready(tiles);
+                    }
+                    Err(err) => {
+                        this.library = Load::Failed(format!("{err:#}"));
+                        this.home = Load::Failed(format!("{err:#}"));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn me_name(&self) -> SharedString {
+        self.me
+            .as_ref()
+            .and_then(|m| m.display_name.clone())
+            .unwrap_or_else(|| "You".into())
+            .into()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_collection(
+        &self,
+        route: Route,
+        kind_label: &str,
+        title: SharedString,
+        description: Option<SharedString>,
+        owner_line: SharedString,
+        image: Option<String>,
+        tracks: Vec<Track>,
+        show_album_column: bool,
+    ) -> Collection {
+        // header + rows + footer
+        let list = ListState::new(tracks.len() + 2, ListAlignment::Top, px(800.));
+        Collection {
+            route,
+            kind_label: kind_label.to_string().into(),
+            title,
+            description,
+            owner_line,
+            image,
+            tracks,
+            show_album_column,
+            list,
+        }
+    }
+
+    // ---------------------------------------------------------------- nav
+
+    pub fn route(&self) -> &Route {
+        &self.history[self.hist_idx]
+    }
+
+    pub fn navigate(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
+        if *self.route() != route {
+            self.history.truncate(self.hist_idx + 1);
+            self.history.push(route.clone());
+            self.hist_idx = self.history.len() - 1;
+        }
+        if route == Route::Search {
+            window.focus(&self.search_focus);
+        } else if self.search_focus.is_focused(window) {
+            window.focus(&self.root_focus);
+        }
+        self.ensure_loaded(&route, false, cx);
+        cx.notify();
+    }
+
+    pub fn can_back(&self) -> bool {
+        self.hist_idx > 0
+    }
+    pub fn can_forward(&self) -> bool {
+        self.hist_idx + 1 < self.history.len()
+    }
+    pub fn back(&mut self, cx: &mut Context<Self>) {
+        if self.can_back() {
+            self.hist_idx -= 1;
+            cx.notify();
+        }
+    }
+    pub fn forward(&mut self, cx: &mut Context<Self>) {
+        if self.can_forward() {
+            self.hist_idx += 1;
+            cx.notify();
+        }
+    }
+
+    /// Fetch a collection/artist page if it isn't loaded. With `play`, start
+    /// playing it once ready.
+    pub fn ensure_loaded(&mut self, route: &Route, play: bool, cx: &mut Context<Self>) {
+        if let Route::Artist(id) = route {
+            if !self.artists.contains_key(id) {
+                self.artists.insert(id.clone(), Load::Loading);
+                let api = self.api.clone();
+                let id = id.clone();
+                cx.spawn(async move |this, cx| {
+                    let res = rt::run({
+                        let id = id.clone();
+                        async move { api.artist(&id).await }
+                    })
+                    .await;
+                    this.update(cx, |this, cx| {
+                        let page = match res {
+                            Ok((artist, top, albums)) => Load::Ready(ArtistPage { artist, top, albums }),
+                            Err(e) => Load::Failed(format!("{e:#}")),
+                        };
+                        this.artists.insert(id.clone(), page);
+                        if play {
+                            this.play_route(&Route::Artist(id), cx);
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .detach();
+            } else if play {
+                self.play_route(route, cx);
+            }
+            return;
+        }
+
+        let Some(key) = route.collection_key() else { return };
+        match self.collections.get(&key) {
+            Some(Load::Ready(_)) => {
+                if play {
+                    self.play_route(route, cx);
+                }
+                return;
+            }
+            Some(Load::Loading) => return,
+            _ => {}
+        }
+        self.collections.insert(key.clone(), Load::Loading);
+        let api = self.api.clone();
+        let route = route.clone();
+        cx.spawn(async move |this, cx| {
+            let r2 = route.clone();
+            let fetched = rt::run(async move {
+                match r2 {
+                    Route::Playlist(id) => api.playlist(&id).await.map(|(p, t)| (Some(p), None, t)),
+                    Route::Album(id) => api.album(&id).await.map(|(a, t)| (None, Some(a), t)),
+                    Route::Liked => api.liked_tracks().await.map(|t| (None, None, t)),
+                    _ => unreachable!(),
+                }
+            })
+            .await;
+            this.update(cx, |this, cx| {
+                let loaded = match fetched {
+                    Ok((Some(p), _, tracks)) => {
+                        let owner = p.owner.display_name.clone().unwrap_or(p.owner.id.clone());
+                        let mut owner_line = owner;
+                        if let Some(f) = p.followers.as_ref().and_then(|f| f.total).filter(|f| *f > 0) {
+                            owner_line.push_str(&format!(" • {} saves", fmt_count(f as u64)));
+                        }
+                        let desc = p
+                            .description
+                            .clone()
+                            .filter(|d| !d.is_empty())
+                            .map(|d| strip_html(&d).into());
+                        Load::Ready(this.make_collection(
+                            route.clone(),
+                            "Playlist",
+                            p.name.clone().into(),
+                            desc,
+                            owner_line.into(),
+                            p.image(640),
+                            tracks,
+                            true,
+                        ))
+                    }
+                    Ok((_, Some(a), tracks)) => {
+                        let artist = a.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
+                        let year = a.release_date.as_deref().and_then(|d| d.get(..4)).unwrap_or("");
+                        let kind = match a.album_type.as_deref() {
+                            Some("single") => "Single",
+                            Some("compilation") => "Compilation",
+                            _ => "Album",
+                        };
+                        Load::Ready(this.make_collection(
+                            route.clone(),
+                            kind,
+                            a.name.clone().into(),
+                            None,
+                            format!("{artist} • {year}").into(),
+                            pick_image(&a.images, 640),
+                            tracks,
+                            false,
+                        ))
+                    }
+                    Ok((None, None, tracks)) => {
+                        this.liked_ids = tracks.iter().filter_map(|t| t.id.clone()).collect();
+                        Load::Ready(this.make_collection(
+                            Route::Liked,
+                            "Playlist",
+                            "Liked Songs".into(),
+                            None,
+                            this.me_name(),
+                            None,
+                            tracks,
+                            true,
+                        ))
+                    }
+                    Err(e) => Load::Failed(format!("{e:#}")),
+                };
+                this.collections.insert(key, loaded);
+                if play {
+                    this.play_route(&route, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    // ------------------------------------------------------------- search
+
+    pub fn set_search_query(&mut self, q: String, cx: &mut Context<Self>) {
+        self.search_query = q;
+        self.search_seq += 1;
+        let seq = self.search_seq;
+        let q = self.search_query.trim().to_string();
+        if q.is_empty() {
+            self.search = None;
+            cx.notify();
+            return;
+        }
+        let api = self.api.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(250)).await;
+            let stale = this.update(cx, |this, _| this.search_seq != seq).unwrap_or(true);
+            if stale {
+                return;
+            }
+            this.update(cx, |this, cx| {
+                if !matches!(this.search, Some(Load::Ready(_))) {
+                    this.search = Some(Load::Loading);
+                }
+                cx.notify();
+            })
+            .ok();
+            let res = rt::run(async move { api.search(&q).await }).await;
+            this.update(cx, |this, cx| {
+                if this.search_seq == seq {
+                    this.search = Some(match res {
+                        Ok(r) => Load::Ready(r),
+                        Err(e) => Load::Failed(format!("{e:#}")),
+                    });
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    // ----------------------------------------------------------- playback
+
+    fn engine(&self) -> Option<&Arc<Engine>> {
+        match &self.engine {
+            EngineState::Ready(e) => Some(e),
+            _ => None,
+        }
+    }
+
+    /// Play a route's tracks from the start (card play buttons).
+    pub fn play_route(&mut self, route: &Route, cx: &mut Context<Self>) {
+        if self.playback.is_current_context(route) && self.playback.current().is_some() {
+            self.toggle_play(cx);
+            return;
+        }
+        if let Route::Artist(id) = route {
+            if let Some(Load::Ready(page)) = self.artists.get(id) {
+                let tracks = page.top.clone();
+                let name = page.artist.name.clone().into();
+                self.play_tracks(tracks, 0, Some((route.clone(), name)), cx);
+            } else {
+                self.ensure_loaded(route, true, cx);
+            }
+            return;
+        }
+        let Some(key) = route.collection_key() else { return };
+        if let Some(Load::Ready(c)) = self.collections.get(&key) {
+            let tracks = c.tracks.clone();
+            let title = c.title.clone();
+            let start = if self.playback.shuffle && !tracks.is_empty() {
+                rand::random_range(0..tracks.len())
+            } else {
+                0
+            };
+            self.play_tracks(tracks, start, Some((route.clone(), title)), cx);
+        } else {
+            self.ensure_loaded(route, true, cx);
+        }
+    }
+
+    pub fn play_tracks(
+        &mut self,
+        tracks: Vec<Track>,
+        start: usize,
+        context: Option<(Route, SharedString)>,
+        cx: &mut Context<Self>,
+    ) {
+        if tracks.is_empty() {
+            return;
+        }
+        let pb = &mut self.playback;
+        pb.queue = tracks;
+        pb.context = context;
+        pb.order = (0..pb.queue.len()).collect();
+        if pb.shuffle {
+            shuffle_keep_first(&mut pb.order, start);
+            pb.pos = Some(0);
+        } else {
+            pb.pos = Some(start.min(pb.queue.len() - 1));
+        }
+        self.load_current(true, cx);
+    }
+
+    fn load_current(&mut self, play: bool, cx: &mut Context<Self>) {
+        let Some(track) = self.playback.current().cloned() else { return };
+        self.playback.set_position(0, false);
+        self.playback.playing = play;
+        if let Some(engine) = self.engine() {
+            engine.load(&track.uri, play, 0);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_play(&mut self, cx: &mut Context<Self>) {
+        if self.playback.current().is_none() {
+            return;
+        }
+        let pos = self.playback.position_ms();
+        let Some(engine) = self.engine().cloned() else { return };
+        if self.playback.playing {
+            engine.pause();
+            self.playback.set_position(pos, false);
+        } else {
+            engine.play();
+            self.playback.set_position(pos, true);
+        }
+        cx.notify();
+    }
+
+    pub fn next(&mut self, auto: bool, cx: &mut Context<Self>) {
+        let Some(p) = self.playback.pos else { return };
+        if auto && self.playback.repeat == Repeat::Track {
+            self.load_current(true, cx);
+            return;
+        }
+        if p + 1 < self.playback.order.len() {
+            self.playback.pos = Some(p + 1);
+            self.load_current(true, cx);
+        } else if self.playback.repeat == Repeat::Context {
+            self.playback.pos = Some(0);
+            self.load_current(true, cx);
+        } else if auto {
+            // End of the list: stop.
+            self.playback.set_position(0, false);
+            cx.notify();
+        } else {
+            // Manual skip past the end wraps to the first track, paused.
+            self.playback.pos = Some(0);
+            self.load_current(false, cx);
+        }
+    }
+
+    pub fn previous(&mut self, cx: &mut Context<Self>) {
+        let Some(p) = self.playback.pos else { return };
+        if self.playback.position_ms() > 3000 || p == 0 {
+            self.seek_ms(0, cx);
+            return;
+        }
+        self.playback.pos = Some(p - 1);
+        self.load_current(true, cx);
+    }
+
+    pub fn seek_ms(&mut self, ms: u64, cx: &mut Context<Self>) {
+        if let Some(engine) = self.engine() {
+            engine.seek(ms as u32);
+        }
+        let playing = self.playback.playing;
+        self.playback.set_position(ms, playing);
+        cx.notify();
+    }
+
+    pub fn seek_fraction(&mut self, f: f32, cx: &mut Context<Self>) {
+        let Some(dur) = self.playback.current().map(|t| t.duration_ms) else { return };
+        self.seek_ms((dur as f32 * f.clamp(0.0, 1.0)) as u64, cx);
+    }
+
+    pub fn set_volume(&mut self, v: f32, cx: &mut Context<Self>) {
+        self.playback.volume = v.clamp(0.0, 1.0);
+        self.playback.muted_from = None;
+        if let Some(engine) = self.engine() {
+            engine.set_volume(self.playback.volume);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        match self.playback.muted_from.take() {
+            Some(prev) => self.set_volume(prev, cx),
+            None => {
+                let prev = self.playback.volume;
+                self.set_volume(0.0, cx);
+                self.playback.muted_from = Some(prev);
+            }
+        }
+    }
+
+    pub fn toggle_shuffle(&mut self, cx: &mut Context<Self>) {
+        let pb = &mut self.playback;
+        pb.shuffle = !pb.shuffle;
+        if let Some(p) = pb.pos {
+            let current = pb.order[p];
+            if pb.shuffle {
+                pb.order = (0..pb.queue.len()).collect();
+                shuffle_keep_first(&mut pb.order, current);
+                pb.pos = Some(0);
+            } else {
+                pb.order = (0..pb.queue.len()).collect();
+                pb.pos = Some(current);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn cycle_repeat(&mut self, cx: &mut Context<Self>) {
+        self.playback.repeat = match self.playback.repeat {
+            Repeat::Off => Repeat::Context,
+            Repeat::Context => Repeat::Track,
+            Repeat::Track => Repeat::Off,
+        };
+        cx.notify();
+    }
+
+    pub fn toggle_like(&mut self, track_id: String, cx: &mut Context<Self>) {
+        let save = !self.liked_ids.contains(&track_id);
+        if save {
+            self.liked_ids.insert(track_id.clone());
+        } else {
+            self.liked_ids.remove(&track_id);
+        }
+        // Liked Songs is stale now; refetch on next visit.
+        if !matches!(self.route(), Route::Liked) {
+            self.collections.remove("liked");
+        }
+        let api = self.api.clone();
+        let id = track_id.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt::run(async move { api.set_saved(&id, save).await }).await;
+            if let Err(err) = res {
+                log::warn!("save track: {err:#}");
+                this.update(cx, |this, cx| {
+                    if save {
+                        this.liked_ids.remove(&track_id);
+                    } else {
+                        this.liked_ids.insert(track_id);
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn on_player_event(&mut self, ev: PlayerEvent, cx: &mut Context<Self>) {
+        let current_uri = self.playback.current().map(|t| t.uri.clone());
+        let is_current = |id: &librespot_core::SpotifyUri| -> bool {
+            match (id.to_uri(), current_uri.as_deref()) {
+                (Ok(u), Some(c)) => u == c,
+                _ => false,
+            }
+        };
+        match ev {
+            PlayerEvent::Playing { track_id, position_ms, .. } if is_current(&track_id) => {
+                self.playback.set_position(position_ms as u64, true);
+            }
+            PlayerEvent::Paused { track_id, position_ms, .. } if is_current(&track_id) => {
+                self.playback.set_position(position_ms as u64, false);
+            }
+            PlayerEvent::PositionCorrection { track_id, position_ms, .. }
+            | PlayerEvent::PositionChanged { track_id, position_ms, .. }
+            | PlayerEvent::Seeked { track_id, position_ms, .. }
+                if is_current(&track_id) =>
+            {
+                let playing = self.playback.playing;
+                self.playback.set_position(position_ms as u64, playing);
+            }
+            PlayerEvent::TimeToPreloadNextTrack { .. } => {
+                if let (Some(next), Some(engine)) = (self.playback.next_track(), self.engine()) {
+                    engine.preload(&next.uri);
+                }
+            }
+            PlayerEvent::EndOfTrack { track_id, .. } | PlayerEvent::Unavailable { track_id, .. }
+                if is_current(&track_id) =>
+            {
+                self.next(true, cx);
+            }
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    pub fn is_liked(&self, track: &Track) -> bool {
+        track.id.as_ref().is_some_and(|id| self.liked_ids.contains(id))
+    }
+
+    pub fn image(&mut self, url: Option<&str>, cx: &mut Context<Self>) -> Option<Arc<Image>> {
+        let url = url?;
+        self.images.update(cx, |images, cx| images.get(url, cx))
+    }
+
+    pub fn image_color(&self, url: Option<&str>, cx: &App) -> Option<gpui::Hsla> {
+        url.and_then(|u| self.images.read(cx).color(u))
+    }
+}
+
+fn shuffle_keep_first(order: &mut Vec<usize>, first: usize) {
+    order.retain(|&i| i != first);
+    order.shuffle(&mut rand::rng());
+    order.insert(0, first);
+}
+
+fn build_home(
+    library: &[Tile],
+    saved_albums: &[Album],
+    recent: Vec<Track>,
+    top_artists: Vec<Artist>,
+    top_tracks: Vec<Track>,
+) -> HomeData {
+    // Recently played albums, de-duplicated, most recent first.
+    let mut seen = HashSet::new();
+    let mut recent_tiles = Vec::new();
+    for t in &recent {
+        if let Some(album) = &t.album {
+            if let Some(id) = &album.id {
+                if seen.insert(id.clone()) {
+                    let artist = album.artists.first().map(|a| a.name.clone()).unwrap_or_else(|| t.artist_names());
+                    recent_tiles.push(Tile {
+                        title: album.name.clone().into(),
+                        subtitle: artist.into(),
+                        image: pick_image(&album.images, 300),
+                        route: Route::Album(id.clone()),
+                        kind: TileKind::Album,
+                    });
+                }
+            }
+        }
+    }
+    let mut shortcuts: Vec<Tile> = library.iter().take(5).cloned().collect();
+    for t in recent_tiles.iter() {
+        if shortcuts.len() >= 8 {
+            break;
+        }
+        if !shortcuts.iter().any(|s| s.route == t.route) {
+            shortcuts.push(t.clone());
+        }
+    }
+    HomeData {
+        shortcuts,
+        recent: recent_tiles,
+        top_artists: top_artists.iter().map(Tile::artist).collect(),
+        top_tracks,
+        your_playlists: library.iter().filter(|t| t.kind == TileKind::Playlist).cloned().collect(),
+        saved_albums: saved_albums.iter().map(Tile::album).collect(),
+    }
+}
+
+pub fn fmt_ms(ms: u64) -> String {
+    let s = ms / 1000;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+pub fn fmt_total(ms: u64) -> String {
+    let mins = ms / 60_000;
+    if mins >= 60 {
+        format!("{} hr {} min", mins / 60, mins % 60)
+    } else {
+        format!("{} min {} sec", mins, (ms / 1000) % 60)
+    }
+}
+
+pub fn fmt_count(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+pub fn fmt_date(iso: &str) -> String {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let parts: Vec<&str> = iso.get(..10).unwrap_or(iso).split('-').collect();
+    match parts.as_slice() {
+        [y, m, d] => {
+            let m: usize = m.parse().unwrap_or(1);
+            let d: u32 = d.parse().unwrap_or(1);
+            format!("{} {}, {}", MONTHS[(m.clamp(1, 12)) - 1], d, y)
+        }
+        _ => iso.to_string(),
+    }
+}
+
+fn strip_html(s: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for c in s.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out.replace("&amp;", "&").replace("&#x27;", "'").replace("&quot;", "\"").replace("&#39;", "'")
+}

@@ -1,0 +1,449 @@
+//! Rendering for the root view. Layout mirrors the Spotify desktop client:
+//! top bar, library sidebar | main view | now-playing panel, player bar.
+
+mod library;
+mod pages;
+mod player;
+
+use std::sync::Arc;
+
+use gpui::{
+    AnyElement, App, Context, Div, ElementId, FontWeight, Image, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels,
+    Render, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage, Svg, Window,
+    div, img, linear_color_stop, linear_gradient, px, svg,
+};
+
+use crate::app::{Drag, Root, Route, Tile, TileKind};
+use crate::theme;
+
+pub fn icon(name: &str, size: Pixels, color: impl Into<gpui::Hsla>) -> Svg {
+    svg()
+        .path(SharedString::from(format!("icons/{name}.svg")))
+        .size(size)
+        .flex_none()
+        .text_color(color.into())
+}
+
+/// A round icon button that brightens on hover.
+pub fn icon_button(
+    id: impl Into<ElementId>,
+    name: &str,
+    size: Pixels,
+    active: bool,
+) -> Stateful<Div> {
+    let color = if active { theme::green() } else { theme::subdued() };
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(size + px(12.))
+        .rounded_full()
+        .cursor_pointer()
+        .text_color(color)
+        .hover(|s| if active { s.text_color(theme::green_hover()) } else { s.text_color(theme::text()) })
+        .child(
+            svg()
+                .path(SharedString::from(format!("icons/{name}.svg")))
+                .size(size)
+                .text_color(color)
+                .hover(|s| if active { s } else { s.text_color(theme::text()) }),
+        )
+}
+
+/// Green circular play/pause button (page headers, card hovers).
+pub fn big_play(id: impl Into<ElementId>, size: Pixels, playing: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(size)
+        .rounded_full()
+        .bg(theme::green())
+        .shadow_lg()
+        .cursor_pointer()
+        .hover(|s| s.bg(theme::green_hover()))
+        .child(icon(if playing { "pause" } else { "play" }, size * 0.42, gpui::black()))
+}
+
+pub fn placeholder_cover(size: Pixels, radius: Pixels, round: bool, name: &str) -> Div {
+    let d = div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(size)
+        .bg(theme::highlight())
+        .child(icon(name, size * 0.4, theme::dim()));
+    if round { d.rounded_full() } else { d.rounded(radius) }
+}
+
+pub fn liked_cover(size: Pixels, radius: Pixels) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(size)
+        .rounded(radius)
+        .bg(linear_gradient(
+            135.,
+            linear_color_stop(theme::liked_from(), 0.),
+            linear_color_stop(theme::liked_to(), 1.),
+        ))
+        .child(icon("heart_filled", size * 0.38, gpui::white()))
+}
+
+impl Root {
+    pub fn cover(
+        &mut self,
+        url: Option<&str>,
+        size: Pixels,
+        radius: Pixels,
+        round: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match self.image(url, cx) {
+            Some(image) => cover_img(image, size, radius, round).into_any_element(),
+            None => placeholder_cover(size, radius, round, if round { "user" } else { "music" })
+                .into_any_element(),
+        }
+    }
+
+    pub fn tile_cover(&mut self, tile: &Tile, size: Pixels, radius: Pixels, cx: &mut Context<Self>) -> AnyElement {
+        if tile.kind == TileKind::Liked {
+            return liked_cover(size, radius).into_any_element();
+        }
+        self.cover(tile.image.as_deref(), size, radius, tile.kind == TileKind::Artist, cx)
+    }
+
+    fn render_top_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let on_home = *self.route() == Route::Home;
+        let searching = self.search_focus.is_focused(window);
+        let query = self.search_query.clone();
+        let avatar = self.me.as_ref().and_then(|m| crate::api::pick_image(&m.images, 64));
+        let initial: SharedString = self
+            .me_name()
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_default()
+            .into();
+        let avatar_el = match self.image(avatar.as_deref(), cx) {
+            Some(image) => cover_img(image, px(32.), px(16.), true).into_any_element(),
+            None => div()
+                .size(px(32.))
+                .rounded_full()
+                .bg(rgb_hex(0xf573a0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(gpui::black())
+                .font_weight(FontWeight::BOLD)
+                .child(initial)
+                .into_any_element(),
+        };
+
+        let nav_arrow = |id: &'static str, name: &str, enabled: bool| {
+            div()
+                .id(id)
+                .size(px(32.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(gpui::rgba(0x00000099))
+                .when_else(enabled, |d| d.cursor_pointer(), |d| d.opacity(0.4))
+                .child(icon(name, px(16.), theme::text()))
+        };
+
+        div()
+            .h(px(64.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .px_2()
+            .gap_2()
+            // Traffic lights live in the top-left corner.
+            .child(div().w(px(72.)).flex_none())
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        nav_arrow("back", "chevron_left", self.can_back())
+                            .on_click(cx.listener(|this, _, _, cx| this.back(cx))),
+                    )
+                    .child(
+                        nav_arrow("forward", "chevron_right", self.can_forward())
+                            .on_click(cx.listener(|this, _, _, cx| this.forward(cx))),
+                    ),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("home")
+                            .size(px(48.))
+                            .rounded_full()
+                            .bg(theme::elevated())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::highlight()))
+                            .child(icon(
+                                if on_home { "home_filled" } else { "home" },
+                                px(24.),
+                                if on_home { theme::text() } else { theme::subdued() },
+                            ))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.navigate(Route::Home, window, cx)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("search-box")
+                            .track_focus(&self.search_focus)
+                            .w(px(474.))
+                            .h(px(48.))
+                            .rounded_full()
+                            .bg(theme::elevated())
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .px_3()
+                            .border_1()
+                            .when_else(
+                                searching,
+                                |d| d.border_color(theme::text()),
+                                |d| d.border_color(gpui::transparent_black()),
+                            )
+                            .hover(|s| s.bg(theme::highlight()))
+                            .cursor_text()
+                            .child(icon("search", px(24.), if searching { theme::text() } else { theme::subdued() }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .items_center()
+                                    .text_base()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .when_else(
+                                        query.is_empty(),
+                                        |d| d.text_color(theme::dim()).child("What do you want to play?"),
+                                        |d| d.text_color(theme::text()).child(query.clone()),
+                                    )
+                                    .when(searching, |d| {
+                                        let caret = div().w(px(1.5)).h(px(20.)).bg(theme::text());
+                                        if query.is_empty() {
+                                            // caret before the placeholder
+                                            d.flex_row_reverse().justify_end().child(caret)
+                                        } else {
+                                            d.child(caret)
+                                        }
+                                    }),
+                            )
+                            .when(!query.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .id("clear-search")
+                                        .cursor_pointer()
+                                        .child(icon("close", px(20.), theme::subdued()))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.set_search_query(String::new(), cx)
+                                        })),
+                                )
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.navigate(Route::Search, window, cx)
+                            }))
+                            .on_key_down(cx.listener(Self::on_search_key)),
+                    ),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("avatar")
+                    .size(px(48.))
+                    .rounded_full()
+                    .bg(theme::elevated())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .mr_1()
+                    .child(avatar_el),
+            )
+    }
+
+    fn on_search_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let ks = &ev.keystroke;
+        cx.stop_propagation();
+        if ks.modifiers.platform {
+            if ks.key == "a" || ks.key == "backspace" {
+                self.set_search_query(String::new(), cx);
+            }
+            return;
+        }
+        match ks.key.as_str() {
+            "backspace" => {
+                let mut q = self.search_query.clone();
+                q.pop();
+                self.set_search_query(q, cx);
+            }
+            "escape" => {
+                window.focus(&self.root_focus);
+                cx.notify();
+            }
+            "enter" | "tab" | "up" | "down" | "left" | "right" => {}
+            _ => {
+                if let Some(ch) = &ks.key_char {
+                    if !ch.chars().any(|c| c.is_control()) {
+                        let mut q = self.search_query.clone();
+                        q.push_str(ch);
+                        if *self.route() != Route::Search {
+                            self.navigate(Route::Search, window, cx);
+                        }
+                        self.set_search_query(q, cx);
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_root_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let ks = &ev.keystroke;
+        match (ks.key.as_str(), ks.modifiers.platform) {
+            ("space", false) => self.toggle_play(cx),
+            ("right", true) => self.next(false, cx),
+            ("left", true) => self.previous(cx),
+            ("k", true) | ("l", true) => self.navigate(Route::Search, window, cx),
+            ("[", true) => self.back(cx),
+            ("]", true) => self.forward(cx),
+            ("up", true) => {
+                let v = self.playback.volume + 0.1;
+                self.set_volume(v, cx)
+            }
+            ("down", true) => {
+                let v = self.playback.volume - 0.1;
+                self.set_volume(v, cx)
+            }
+            _ => {}
+        }
+    }
+
+    fn on_drag_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(drag) = self.drag else { return };
+        if ev.pressed_button != Some(MouseButton::Left) {
+            self.end_drag(cx);
+            return;
+        }
+        match drag {
+            Drag::Seek => {
+                self.seek_preview = Some(fraction(self.seek_bounds.get(), ev.position.x));
+                cx.notify();
+            }
+            Drag::Volume => {
+                let f = fraction(self.volume_bounds.get(), ev.position.x);
+                self.set_volume(f, cx);
+            }
+        }
+    }
+
+    fn end_drag(&mut self, cx: &mut Context<Self>) {
+        if self.drag.take() == Some(Drag::Seek) {
+            if let Some(f) = self.seek_preview.take() {
+                self.seek_fraction(f, cx);
+            }
+        }
+        cx.notify();
+    }
+}
+
+pub fn fraction(bounds: gpui::Bounds<Pixels>, x: Pixels) -> f32 {
+    let w = bounds.size.width;
+    if w <= px(0.) {
+        return 0.;
+    }
+    ((x - bounds.origin.x) / w).clamp(0., 1.)
+}
+
+pub fn cover_img(image: Arc<Image>, size: Pixels, radius: Pixels, round: bool) -> gpui::Img {
+    let i = img(image).size(size).flex_none().object_fit(ObjectFit::Cover);
+    if round { i.rounded_full() } else { i.rounded(radius) }
+}
+
+pub fn rgb_hex(hex: u32) -> gpui::Rgba {
+    gpui::rgb(hex)
+}
+
+/// `.when` / `.when_else` without pulling in gpui's FluentBuilder at every call site.
+pub trait When: Sized {
+    fn when(self, cond: bool, f: impl FnOnce(Self) -> Self) -> Self {
+        if cond { f(self) } else { self }
+    }
+    fn when_else(self, cond: bool, a: impl FnOnce(Self) -> Self, b: impl FnOnce(Self) -> Self) -> Self {
+        if cond { a(self) } else { b(self) }
+    }
+}
+impl<T: IntoElement> When for T {}
+
+impl Render for Root {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let top = self.render_top_bar(window, cx).into_any_element();
+        let library = self.render_library(cx).into_any_element();
+        let main = self.render_main(window, cx);
+        let right = self.right_panel.then(|| self.render_now_playing_panel(cx).into_any_element());
+        let bar = self.render_player_bar(cx).into_any_element();
+
+        div()
+            .id("root")
+            .track_focus(&self.root_focus)
+            .on_key_down(cx.listener(Self::on_root_key))
+            .on_mouse_move(cx.listener(Self::on_drag_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                if this.drag.is_some() {
+                    this.end_drag(cx)
+                }
+            }))
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme::base())
+            .text_color(theme::text())
+            .font_family(theme::FONT)
+            .text_sm()
+            .child(top)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .gap_2()
+                    .px_2()
+                    .child(library)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .rounded_lg()
+                            .bg(theme::surface())
+                            .overflow_hidden()
+                            .child(main),
+                    )
+                    .children(right),
+            )
+            .child(bar)
+    }
+}
