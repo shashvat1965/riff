@@ -1,6 +1,7 @@
 mod api;
 mod app;
 mod auth;
+mod control;
 mod engine;
 mod images;
 mod media;
@@ -114,6 +115,25 @@ fn main() {
 
     // Start tokio before the UI so backend calls never wait on it.
     rt::runtime();
+    // Terminate/interrupt/hangup skip gpui's quit hooks; stop Soloist anyway so
+    // it never outlives Riff (it would keep playing and lock its data dir).
+    rt::runtime().spawn(async {
+        use tokio::signal::unix::{SignalKind, signal};
+        let (Ok(mut term), Ok(mut int), Ok(mut hup)) = (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::interrupt()),
+            signal(SignalKind::hangup()),
+        ) else {
+            return;
+        };
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+            _ = hup.recv() => {}
+        }
+        soloist::kill_running();
+        std::process::exit(0);
+    });
 
     mark("main: runtime up");
     Application::new().with_assets(Assets).run(|cx: &mut App| {

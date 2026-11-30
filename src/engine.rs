@@ -129,7 +129,11 @@ impl Engine {
         let v = v.clamp(0.0, 1.0);
         match &self.inner {
             Inner::Librespot(b) => b.mixer.set_volume((v * u16::MAX as f32) as u16),
-            Inner::Soloist(b) => b.sol.set_volume((v * 100.0).round() as u8),
+            Inner::Soloist(b) => {
+                let vol = (v * 100.0).round() as u8;
+                b.state.lock().want_volume = Some(vol);
+                b.sol.set_volume(vol);
+            }
         }
     }
 
@@ -242,7 +246,22 @@ struct SolState {
     current: Option<String>,
     status: String,
     position_ms: u32,
+    /// Last position_sync: (position, when received, speed), to extrapolate.
+    synced: Option<(u32, std::time::Instant, f64)>,
     active: bool,
+    /// Volume Riff wants (0-100). Soloist ignores set_volume until it is the
+    /// active device, so it is re-applied whenever it becomes active.
+    want_volume: Option<u8>,
+}
+
+impl SolState {
+    fn now_position(&self) -> u32 {
+        match self.synced {
+            Some((p, at, speed)) if speed > 0.0 => p + (at.elapsed().as_millis() as f64 * speed) as u32,
+            Some((p, _, _)) => p,
+            None => self.position_ms,
+        }
+    }
 }
 
 struct SoloistBackend {
@@ -280,12 +299,13 @@ impl SoloistBackend {
         let state = Arc::new(Mutex::new(SolState::default()));
         let (tx, rx) = mpsc::unbounded_channel::<PlayerEvent>();
         let st = state.clone();
+        let cmd = sol.sender();
         tokio::spawn(async move {
             for v in early {
-                translate(&v, &st, &tx);
+                translate(&v, &st, &tx, &cmd);
             }
             while let Some(v) = raw.recv().await {
-                translate(&v, &st, &tx);
+                translate(&v, &st, &tx, &cmd);
             }
             log::warn!("soloist: event stream ended");
         });
@@ -357,7 +377,7 @@ fn uri_of(v: &Value) -> Option<String> {
 }
 
 /// Map one Soloist WebSocket event onto librespot-style player events.
-fn translate(v: &Value, st: &Mutex<SolState>, tx: &UnboundedSender<PlayerEvent>) {
+fn translate(v: &Value, st: &Mutex<SolState>, tx: &UnboundedSender<PlayerEvent>, cmd: &UnboundedSender<Value>) {
     let ty = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
     let mut s = st.lock();
     let id = |u: &str| SpotifyUri::from_uri(u).ok();
@@ -367,7 +387,13 @@ fn translate(v: &Value, st: &Mutex<SolState>, tx: &UnboundedSender<PlayerEvent>)
     match ty {
         "device_changed" | "auth_state" => {
             if let Some(a) = v.get("is_active").and_then(|b| b.as_bool()) {
+                let became_active = a && !s.active;
                 s.active = a;
+                if became_active {
+                    if let Some(vol) = s.want_volume {
+                        let _ = cmd.send(serde_json::json!({ "type": "command", "command": "set_volume", "volume": vol }));
+                    }
+                }
             }
         }
         "playback_state" | "track_changed" => {
@@ -404,7 +430,9 @@ fn translate(v: &Value, st: &Mutex<SolState>, tx: &UnboundedSender<PlayerEvent>)
             let was = std::mem::replace(&mut s.status, status.clone());
             let Some(cur) = s.current.clone() else { return };
             let Some(track_id) = id(&cur) else { return };
-            let position_ms = s.position_ms;
+            let position_ms = s.now_position();
+            // Freeze the clock at the pause point so the next sync starts there.
+            s.synced = Some((position_ms, std::time::Instant::now(), if status == "playing" { 1.0 } else { 0.0 }));
             match status.as_str() {
                 "playing" => emit(PlayerEvent::Playing { play_request_id: 0, track_id, position_ms }),
                 "paused" => emit(PlayerEvent::Paused { play_request_id: 0, track_id, position_ms }),
@@ -419,6 +447,10 @@ fn translate(v: &Value, st: &Mutex<SolState>, tx: &UnboundedSender<PlayerEvent>)
             let Some(p) = v.pointer("/position/position_ms").and_then(|x| x.as_u64()) else { return };
             s.position_ms = p as u32;
             let speed = v.pointer("/position/speed").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            // Buffering reports speed 0 at position 0; don't let it reset the clock.
+            if speed > 0.0 || p > 0 {
+                s.synced = Some((p as u32, std::time::Instant::now(), speed));
+            }
             let Some(cur) = s.current.clone() else { return };
             let Some(track_id) = id(&cur) else { return };
             // Only report positions while actually advancing; buffering emits

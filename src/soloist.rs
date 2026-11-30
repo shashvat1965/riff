@@ -80,7 +80,30 @@ pub fn kill_running() {
 /// our binary path).
 fn kill_stale() {
     let bin = binary_path();
+    let running = || {
+        std::process::Command::new("pgrep")
+            .arg("-f")
+            .arg(bin.as_os_str())
+            .output()
+            .map(|o| !o.stdout.is_empty())
+            .unwrap_or(false)
+    };
+    if !running() {
+        return;
+    }
+    log::warn!("soloist: stopping a leftover instance");
     let _ = std::process::Command::new("pkill").arg("-f").arg(bin.as_os_str()).status();
+    // It holds a lock on the data dir until it has fully exited; a new
+    // instance started before then refuses to run.
+    for i in 0..40 {
+        if !running() {
+            return;
+        }
+        if i == 20 {
+            let _ = std::process::Command::new("pkill").arg("-9").arg("-f").arg(bin.as_os_str()).status();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
 }
 
 impl Soloist {

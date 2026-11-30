@@ -443,7 +443,90 @@ impl Root {
         this
     }
 
+    /// Serve the local control socket (see control.rs).
+    fn start_control(&mut self, cx: &mut Context<Self>) {
+        if std::env::var_os("RIFF_SHOT").is_some() {
+            return; // headless test runs must not take over the real socket
+        }
+        let mut rx = crate::control::listen();
+        let task = cx.spawn(async move |this, cx| {
+            while let Some(req) = rx.recv().await {
+                let reply = this
+                    .update(cx, |this, cx| this.handle_control(&req.line, cx))
+                    .unwrap_or_else(|_| "{\"error\":\"app gone\"}".into());
+                let _ = req.reply.send(reply);
+            }
+        });
+        self._tasks.push(task);
+    }
+
+    fn handle_control(&mut self, line: &str, cx: &mut Context<Self>) -> String {
+        let (cmd, arg) = line.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((line, ""));
+        let err = |m: String| serde_json::json!({ "error": m }).to_string();
+        match cmd {
+            "state" => {}
+            "play" => {
+                let route = match arg.split_once(':') {
+                    None if arg == "liked" => Some(Route::Liked),
+                    Some(("playlist", id)) => Some(Route::Playlist(id.into())),
+                    Some(("album", id)) => Some(Route::Album(id.into())),
+                    Some(("artist", id)) => Some(Route::Artist(id.into())),
+                    Some(("lib", n)) => match &self.library {
+                        Load::Ready(tiles) => n.parse::<usize>().ok().and_then(|n| tiles.get(n)).map(|t| t.route.clone()),
+                        _ => return err("library not loaded yet".into()),
+                    },
+                    _ => None,
+                };
+                let Some(route) = route else { return err(format!("bad route {arg:?}")) };
+                // A fresh start of that list, even if it is the current context.
+                self.playback.context = None;
+                self.play_route(&route, cx);
+            }
+            "pause" => {
+                if self.playback.playing {
+                    self.toggle_play(cx)
+                }
+            }
+            "resume" => {
+                if !self.playback.playing {
+                    self.toggle_play(cx)
+                }
+            }
+            "toggle" => self.toggle_play(cx),
+            "next" => self.next(false, cx),
+            "prev" => self.previous(cx),
+            "seek" => match arg.parse::<u64>() {
+                Ok(ms) => self.seek_ms(ms, cx),
+                Err(_) => return err("seek needs ms".into()),
+            },
+            "volume" => match arg.parse::<f32>() {
+                Ok(v) => self.set_volume(v, cx),
+                Err(_) => return err("volume needs 0.0-1.0".into()),
+            },
+            _ => return err(format!("unknown command {cmd:?}")),
+        }
+        let t = self.playback.current();
+        serde_json::json!({
+            "engine": match &self.engine {
+                EngineState::Ready(e) => e.backend_name().to_string(),
+                EngineState::Connecting => "connecting".into(),
+                EngineState::Failed(e) => format!("failed: {e}"),
+            },
+            "track": t.map(|t| t.name.clone()),
+            "artist": t.map(|t| t.artist_names()),
+            "uri": t.map(|t| t.uri.clone()),
+            "playing": self.playback.playing,
+            "position_ms": self.playback.position_ms(),
+            "duration_ms": t.map(|t| t.duration_ms),
+            "volume": self.playback.volume,
+            "context": self.playback.context.as_ref().map(|(_, n)| n.to_string()),
+            "notice": self.play_notice.as_ref().map(|n| n.to_string()),
+        })
+        .to_string()
+    }
+
     fn start(&mut self, cx: &mut Context<Self>) {
+        self.start_control(cx);
         // Progress ticker: repaint while playing.
         let ticker = cx.spawn(async move |this, cx| {
             loop {
