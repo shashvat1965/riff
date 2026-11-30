@@ -18,7 +18,7 @@ use synthetic clicks, and never move the window on screen.
   they never need a browser. If a run ever logs `waiting for Spotify login`, stop and report it.
 
 ## Timing
-`RUST_LOG=riff=info` prints `timing: <milestone> at <ms> ms` lines (see `crate::mark`). Add marks
-for anything you optimise and report before/after numbers. A cold start = move
-`~/Library/Application Support/riff/snapshot.json` aside **in your own copy only**? No: don't touch the
-user's data dir. Measure warm start, and measure network paths by logging durations around API calls.
+`RUST_LOG=riff=info` prints `timing: <milestone> at <ms> ms` lines (see `crate::mark` in main.rs).
+Add marks for anything you optimise and report before/after numbers. Never delete or edit files in
+`~/Library/Application Support/riff/` (the user's login and cache). To measure a cold start, add
+an env flag that ignores snapshot.json for that run instead.
