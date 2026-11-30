@@ -7,7 +7,7 @@ use gpui::{
 };
 
 use super::text_input::{TextInput, TextInputEvent};
-use super::{When, icon};
+use super::{PopupKind, When, icon};
 use crate::app::{Load, Root, Route, Tile, TileKind};
 use crate::theme;
 
@@ -237,8 +237,12 @@ impl Root {
                             .flex()
                             .items_center()
                             .justify_center()
+                            .cursor_pointer()
                             .hover(|s| s.bg(theme::elevated()))
-                            .child(icon("plus", px(16.), theme::subdued())),
+                            .child(icon("plus", px(16.), theme::subdued()))
+                            .on_click(cx.listener(|this, ev: &gpui::ClickEvent, _, cx| {
+                                this.toggle_popup(PopupKind::Library, ev.position(), cx)
+                            })),
                     ),
             )
             .child(body)
@@ -421,8 +425,12 @@ impl Root {
                             .flex()
                             .items_center()
                             .justify_center()
+                            .cursor_pointer()
                             .hover(|s| s.bg(theme::elevated()))
-                            .child(icon("plus", px(16.), theme::subdued())),
+                            .child(icon("plus", px(16.), theme::subdued()))
+                            .on_click(cx.listener(|this, ev: &gpui::ClickEvent, _, cx| {
+                                this.toggle_popup(PopupKind::Library, ev.position(), cx)
+                            })),
                     ),
             )
             .child(

@@ -7,7 +7,7 @@ use gpui::{
     linear_gradient, list, px,
 };
 
-use super::{When, big_play, icon, icon_button, skeleton};
+use super::{PopupKind, When, big_play, icon, icon_button, skeleton};
 use crate::api::{Track, pick_image};
 use crate::app::{
     DiscoFilter, HomeData, Load, Root, Route, Tile, TileKind, fmt_count, fmt_date, fmt_ms, fmt_total,
@@ -799,7 +799,14 @@ impl Root {
                                 icon_button("collection-shuffle", "shuffle", px(28.), self.playback.shuffle)
                                     .on_click(cx.listener(|this, _, _, cx| this.toggle_shuffle(cx))),
                             )
-                            .child(icon_button("collection-more", "dots", px(28.), false)),
+                            .child(
+                                icon_button("collection-more", "dots", px(28.), false).on_click(cx.listener({
+                                    let route = route.clone();
+                                    move |this, ev: &gpui::ClickEvent, _, cx| {
+                                        this.toggle_popup(PopupKind::Collection(route.clone()), ev.position(), cx)
+                                    }
+                                })),
+                            ),
                     )
                     .child(table_header(cols)),
             )
@@ -1236,6 +1243,14 @@ impl Root {
                             .cursor_pointer()
                             .font_weight(FontWeight::BOLD)
                             .child("Following"),
+                    )
+                    .child(
+                        icon_button("artist-more", "dots", px(28.), false).on_click(cx.listener({
+                            let route = route.clone();
+                            move |this, ev: &gpui::ClickEvent, _, cx| {
+                                this.toggle_popup(PopupKind::Collection(route.clone()), ev.position(), cx)
+                            }
+                        })),
                     ),
             )
             .child(div().px_6().pb_2().text_2xl().font_weight(FontWeight::BOLD).child("Popular"))

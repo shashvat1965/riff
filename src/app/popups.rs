@@ -1,0 +1,235 @@
+//! Actions behind the popover menus (devices, page "...", library "+", avatar).
+//! Lives under `app` so it can reach Playback's private position helpers.
+
+use std::time::{Duration, Instant};
+
+use gpui::{ClipboardItem, Context, Pixels, Point, Window};
+
+use super::{Load, Root, Route, Tile, TileKind};
+use crate::api::{Device, Track};
+use crate::rt;
+use crate::ui::popup::{Action, Popup, PopupKind, next_playlist_name};
+
+/// How often the devices icon re-checks which device is playing.
+const DEVICE_POLL: Duration = Duration::from_secs(10);
+/// An outside click closes the popover on mouse-down; the button's own click
+/// follows within this window and must not reopen it.
+const REOPEN_GUARD: Duration = Duration::from_millis(300);
+
+/// Headless test runs must not open browser windows or log out for real.
+fn in_shot_mode() -> bool {
+    std::env::var_os("RIFF_SHOT").is_some()
+}
+
+impl Root {
+    /// Open `kind` at the click, or close it if it is already open.
+    pub fn toggle_popup(&mut self, kind: PopupKind, at: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.popup.as_ref().is_some_and(|p| p.kind.key() == kind.key()) {
+            self.popup = None;
+            cx.notify();
+            return;
+        }
+        if let Some((key, at_time)) = self.popup_dismissed.take() {
+            if key == kind.key() && at_time.elapsed() < REOPEN_GUARD {
+                return;
+            }
+        }
+        self.menu = None;
+        if kind == PopupKind::Devices {
+            self.refresh_devices(cx);
+        }
+        self.popup = Some(Popup { kind, at });
+        cx.notify();
+    }
+
+    /// Outside click: close and remember which popover, see REOPEN_GUARD.
+    pub fn dismiss_popup(&mut self, cx: &mut Context<Self>) {
+        if let Some(p) = self.popup.take() {
+            self.popup_dismissed = Some((p.kind.key(), Instant::now()));
+            cx.notify();
+        }
+    }
+
+    pub fn run_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            Action::QueueAll(route) => {
+                let tracks = self.route_tracks(&route);
+                self.add_tracks_to_queue(tracks, cx);
+            }
+            Action::GoToArtist(id) => self.navigate(Route::Artist(id), window, cx),
+            Action::CopyLink(url) => cx.write_to_clipboard(ClipboardItem::new_string(url)),
+            Action::OpenUrl(url) => open_url(&url),
+            Action::NewPlaylist => self.create_playlist(window, cx),
+            Action::LogOut => self.log_out(cx),
+        }
+    }
+
+    /// Append tracks to the user queue, in page order.
+    pub fn add_tracks_to_queue(&mut self, tracks: Vec<Track>, cx: &mut Context<Self>) {
+        if tracks.is_empty() {
+            return;
+        }
+        self.playback.user_queue.extend(tracks);
+        // Nothing playing yet: the queue's first track starts, like a single add does.
+        if self.playback.current().is_none() {
+            self.next(false, cx);
+        }
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------ devices
+
+    fn apply_devices(&mut self, res: anyhow::Result<Vec<Device>>, cx: &mut Context<Self>) {
+        match res {
+            Ok(list) => {
+                self.devices.other_active = list.iter().any(|d| d.is_active && !d.is_this_device());
+                self.devices.list = Load::Ready(list);
+            }
+            Err(e) => {
+                log::warn!("devices: {e:#}");
+                if !matches!(self.devices.list, Load::Ready(_)) {
+                    self.devices.list = Load::Failed(format!("{e:#}"));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Fetch the device list (the popover shows the previous list meanwhile).
+    pub fn refresh_devices(&mut self, cx: &mut Context<Self>) {
+        let api = self.api.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt::run(async move { api.devices().await }).await;
+            this.update(cx, |this, cx| this.apply_devices(res, cx)).ok();
+        })
+        .detach();
+    }
+
+    /// Background refresh so the devices icon is green while another device plays.
+    pub(super) fn start_device_poll(&mut self, cx: &mut Context<Self>) {
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                // Not before the Web API login exists: a request would start one.
+                let ready = this.update(cx, |this, _| matches!(this.library, Load::Ready(_))).unwrap_or(false);
+                if ready {
+                    let Ok(api) = this.update(cx, |this, _| this.api.clone()) else { return };
+                    let res = rt::run(async move { api.devices().await }).await;
+                    if this.update(cx, |this, cx| this.apply_devices(res, cx)).is_err() {
+                        return;
+                    }
+                    cx.background_executor().timer(DEVICE_POLL).await;
+                }
+            }
+        });
+        self._tasks.push(task);
+    }
+
+    /// Move playback to `device` (PUT /v1/me/player). Leaving Riff shows it paused.
+    pub fn transfer_to(&mut self, device: Device, cx: &mut Context<Self>) {
+        let Some(id) = device.id.clone() else { return };
+        if device.is_active {
+            return;
+        }
+        if let Load::Ready(list) = &mut self.devices.list {
+            for d in list.iter_mut() {
+                d.is_active = d.id == device.id;
+            }
+        }
+        self.devices.other_active = !device.is_this_device();
+        if !device.is_this_device() {
+            // The other device takes over; Riff keeps its place but stops.
+            let pos = self.playback.position_ms();
+            self.playback.set_position(pos, false);
+        }
+        cx.notify();
+        let api = self.api.clone();
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = rt::run(async move { api.transfer_playback(&id).await }).await {
+                log::warn!("transfer playback: {e:#}");
+            }
+            // Spotify's device list lags a moment behind the transfer.
+            cx.background_executor().timer(Duration::from_millis(1200)).await;
+            this.update(cx, |this, cx| this.refresh_devices(cx)).ok();
+        })
+        .detach();
+    }
+
+    // ------------------------------------------------------------ library
+
+    /// Library "+" -> "Create a new playlist": make "My Playlist #N", put it
+    /// first in the library and open it.
+    pub fn create_playlist(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(me) = self.me.clone() else {
+            log::warn!("create playlist: profile not loaded yet");
+            return;
+        };
+        let name = match &self.library {
+            Load::Ready(tiles) => {
+                next_playlist_name(tiles.iter().filter(|t| t.kind == TileKind::Playlist).map(|t| t.title.as_ref()))
+            }
+            _ => return,
+        };
+        let api = self.api.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = rt::run(async move { api.create_playlist(&me.id, &name).await }).await;
+            let p = match res {
+                Ok(p) => p,
+                Err(e) => {
+                    log::warn!("create playlist: {e:#}");
+                    return;
+                }
+            };
+            log::info!("created playlist {} ({})", p.name, p.id);
+            let mut p = p;
+            this.update_in(cx, |this, window, cx| {
+                // The create response carries only the owner's id; show the name.
+                if p.owner.display_name.is_none() {
+                    p.owner.display_name = this.me.as_ref().and_then(|m| m.display_name.clone());
+                }
+                // Right after Liked Songs, which always leads the list.
+                if let Load::Ready(tiles) = &mut this.library {
+                    tiles.insert(tiles.len().min(1), Tile::playlist(&p));
+                }
+                let route = Route::Playlist(p.id.clone());
+                if let Some(key) = route.collection_key() {
+                    // Open instantly on the (empty) page rather than a skeleton.
+                    let owner = this.me_name();
+                    let page =
+                        this.make_collection(route.clone(), "Playlist", p.name.clone().into(), None, owner, p.image(640), Vec::new(), true);
+                    this.collections.insert(key, Load::Ready(page));
+                }
+                this.navigate(route, window, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    // ------------------------------------------------------------- avatar
+
+    /// Delete the Web API login and quit; the next launch asks to sign in again.
+    pub fn log_out(&mut self, cx: &mut Context<Self>) {
+        let dir = crate::auth::data_dir();
+        // A scripted UI test must never delete a real login: it only counts
+        // when pointed at its own data dir.
+        if in_shot_mode() && std::env::var_os("RIFF_DATA_DIR").is_none() {
+            log::warn!("log out: skipped in a RIFF_SHOT run without RIFF_DATA_DIR");
+        } else {
+            match crate::auth::delete_web_token_in(&dir) {
+                Ok(had) => log::info!("log out: token {} in {}", if had { "deleted" } else { "not found" }, dir.display()),
+                Err(e) => log::warn!("log out: deleting the token failed: {e}"),
+            }
+        }
+        cx.quit();
+    }
+}
+
+/// Open a page in the default browser (only logged in headless test runs).
+fn open_url(url: &str) {
+    if in_shot_mode() {
+        log::info!("open url (suppressed in RIFF_SHOT): {url}");
+    } else {
+        open::that_in_background(url);
+    }
+}

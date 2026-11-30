@@ -5,7 +5,7 @@ use gpui::{
     ParentElement, StatefulInteractiveElement, Styled, canvas, div, px,
 };
 
-use super::{When, fraction, icon, icon_button};
+use super::{PopupKind, When, fraction, icon, icon_button};
 use crate::app::{Drag, EngineState, Repeat, Root, fmt_ms};
 use crate::theme;
 
@@ -168,7 +168,12 @@ impl Root {
                     cx.notify();
                 })),
             )
-            .child(icon_button("bar-devices", "devices", px(16.), false))
+            .child(
+                icon_button("bar-devices", "devices", px(16.), self.devices.other_active)
+                    .on_click(cx.listener(|this, ev: &gpui::ClickEvent, _, cx| {
+                        this.toggle_popup(PopupKind::Devices, ev.position(), cx)
+                    })),
+            )
             .child(icon_button("bar-vol", vol_icon, px(16.), false).on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx))))
             .child(
                 div().w(px(93.)).child(slider(

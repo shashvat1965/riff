@@ -34,7 +34,8 @@ macro_rules! icons {
 }
 
 icons!(
-    "check", "check_circle", "chevron_left", "chevron_right", "clock", "close", "devices", "dots",
+    "check", "check_circle", "chevron_left", "chevron_right", "clock", "close", "device_computer",
+    "device_phone", "device_speaker", "devices", "dots",
     "equalizer", "heart", "heart_filled", "home", "home_filled", "library", "list", "music",
     "next", "now_playing", "pause", "play", "plus", "prev", "queue", "repeat", "repeat_one",
     "search", "shuffle", "user", "verified", "volume", "volume_low", "volume_mute",

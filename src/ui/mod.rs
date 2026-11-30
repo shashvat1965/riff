@@ -3,6 +3,7 @@
 
 mod library;
 pub mod menu;
+pub mod popup;
 mod pages;
 mod player;
 mod queue;
@@ -11,6 +12,7 @@ mod search;
 pub mod text_input;
 
 pub use library::LibraryUi;
+pub use popup::PopupKind;
 pub use search::SearchUi;
 
 use std::sync::Arc;
@@ -278,7 +280,12 @@ impl Root {
                     .items_center()
                     .justify_center()
                     .mr_1()
-                    .child(avatar_el),
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::highlight()))
+                    .child(avatar_el)
+                    .on_click(cx.listener(|this, ev: &gpui::ClickEvent, _, cx| {
+                        this.toggle_popup(PopupKind::Account, ev.position(), cx)
+                    })),
             )
     }
 
@@ -385,6 +392,7 @@ impl Render for Root {
             }
         });
         let menu = self.render_menu(cx);
+        let popup = self.render_popup(window, cx);
         let bar = self.render_player_bar(cx).into_any_element();
 
         div()
@@ -428,6 +436,7 @@ impl Render for Root {
             )
             .child(bar)
             .children(menu)
+            .children(popup)
             .into_any_element()
     }
 }
