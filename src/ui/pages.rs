@@ -543,7 +543,11 @@ impl Root {
         let mut page = div().relative().size_full().child(
             list(
                 state,
-                cx.processor(move |this, ix: usize, _window, cx| this.render_collection_item(&key2, ix, cx)),
+                // gpui lays list items out at content width; force full width so the
+                // header spans the panel and the flexible Title/Album columns get space.
+                cx.processor(move |this, ix: usize, _window, cx| {
+                    div().w_full().child(this.render_collection_item(&key2, ix, cx)).into_any_element()
+                }),
             )
             .size_full(),
         );
