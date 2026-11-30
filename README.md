@@ -38,15 +38,16 @@ opening Liked Songs with 3,000+ tracks takes about 0.2 s.
 - Right-click menus on tracks; like / unlike; go to artist or album; copy links
 - Shuffle, repeat (context / one), seek, volume, media keys and the macOS Now
   Playing widget
-- Spotify Connect: Riff is a device your phone can send music to, and it can
-  hand playback to your other devices
+- Spotify Connect: Riff is a device your phone can send music to, and the
+  device picker hands playback to your other devices
+- Follow artists, create playlists, and the "…", "+" and account menus
 - Remembers your queue, position, volume and panels between launches
 - Keyboard shortcuts (below)
 
 | | |
 |---|---|
 | ![Artist page](docs/screenshots/artist.png) | ![Search](docs/screenshots/search.png) |
-| ![Queue](docs/screenshots/queue.png) | ![Library rail](docs/screenshots/rail.png) |
+| ![Queue](docs/screenshots/queue.png) | ![Track menu](docs/screenshots/menu.png) |
 
 ## Requirements
 
@@ -86,6 +87,23 @@ opening Liked Songs with 3,000+ tracks takes about 0.2 s.
 
 Soloist builds expire 90 days after Spotify builds them. When playback stops
 working, run `install-soloist.sh` again to fetch a fresh build.
+
+### Recommended: use your own client ID
+
+Out of the box, Riff's library login uses a public client ID shared with other
+open-source Spotify clients, so it shares their rate limit and busy moments get
+slow. Give Riff its own quota in a minute:
+
+1. In the [Spotify for Developers dashboard](https://developer.spotify.com/dashboard),
+   create an app with the redirect URI `http://127.0.0.1:8989/login` and the
+   *Web API* enabled.
+2. Copy its **Client ID** and save it for Riff:
+
+   ```bash
+   echo YOUR_CLIENT_ID > ~/Library/Application\ Support/riff/client_id
+   ```
+
+3. Restart Riff and approve the login page once.
 
 ## How it works
 
@@ -149,8 +167,8 @@ app) is described in [docs/TESTING.md](docs/TESTING.md).
 ## Known limitations
 
 - Riff isn't notarized; see the Gatekeeper note above.
-- The Web API login borrows a widely shared public client ID, so Spotify may
-  rate-limit busy moments (requests pause and retry automatically).
+- Without your own client ID, the shared one can get rate-limited (requests
+  pause and retry automatically). See [above](#recommended-use-your-own-client-id).
 - Soloist has to be re-installed about every 90 days (`install-soloist.sh`).
 - Podcasts and audiobooks aren't supported yet.
 
