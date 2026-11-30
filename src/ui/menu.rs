@@ -19,12 +19,16 @@ pub struct ContextMenu {
 
 impl Root {
     pub fn open_menu(&mut self, track: Track, position: Point<Pixels>, cx: &mut Context<Self>) {
+        self.popup = None;
         self.menu = Some(ContextMenu { track, position });
         cx.notify();
     }
 
+    /// Close whichever overlay is open: the track menu or a popover.
     pub fn close_menu(&mut self, cx: &mut Context<Self>) {
-        if self.menu.take().is_some() {
+        let track_menu = self.menu.take().is_some();
+        let popup = self.popup.take().is_some();
+        if track_menu || popup {
             cx.notify();
         }
     }
@@ -138,7 +142,7 @@ impl Root {
     }
 }
 
-trait EnabledStyle: Sized {
+pub(super) trait EnabledStyle: Sized {
     fn when_enabled(self, enabled: bool) -> Self;
 }
 

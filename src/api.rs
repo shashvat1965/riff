@@ -177,6 +177,39 @@ pub struct User {
     pub images: Vec<Image>,
 }
 
+/// A Spotify Connect device from `GET /v1/me/player/devices`.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct Device {
+    /// Null for restricted devices, which can't be transferred to.
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    /// "Computer", "Smartphone", "Speaker", "TV", ...
+    #[serde(default, rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub is_active: bool,
+}
+
+impl Device {
+    /// This app's own Connect device (the Soloist engine registers it as "Riff").
+    pub fn is_this_device(&self) -> bool {
+        self.name == crate::soloist::DEVICE_NAME
+    }
+}
+
+/// Body of `PUT /v1/me/player`: move playback to `id` and keep playing.
+pub fn transfer_body(id: &str) -> Value {
+    serde_json::json!({ "device_ids": [id], "play": true })
+}
+
+/// `RIFF_FAKE_DEVICES=<json array>`, honoured only together with RIFF_SHOT:
+/// headless UI tests get a device list without touching real playback.
+fn fake_devices() -> Option<Vec<Device>> {
+    std::env::var_os("RIFF_SHOT")?;
+    serde_json::from_str(&std::env::var("RIFF_FAKE_DEVICES").ok()?).ok()
+}
+
 #[derive(Debug, Deserialize, serde::Serialize)]
 pub struct Paging<T> {
     pub items: Vec<T>,
@@ -240,6 +273,10 @@ impl Api {
     }
 
     async fn send(&self, method: reqwest::Method, url: &str) -> Result<reqwest::Response> {
+        self.send_body(method, url, None).await
+    }
+
+    async fn send_body(&self, method: reqwest::Method, url: &str, body: Option<&Value>) -> Result<reqwest::Response> {
         let url = if url.starts_with("http") { url.to_string() } else { format!("{BASE}{url}") };
         let mut attempt = 0;
         let mut throttled = 0;
@@ -252,13 +289,12 @@ impl Api {
                 tokio::time::sleep(w).await;
             }
             let token = self.tokens.access_token().await?;
-            let resp = self
-                .http
-                .request(method.clone(), &url)
-                .bearer_auth(token)
-                .header("content-length", "0")
-                .send()
-                .await?;
+            let req = self.http.request(method.clone(), &url).bearer_auth(token);
+            let req = match body {
+                Some(b) => req.json(b),
+                None => req.header("content-length", "0"),
+            };
+            let resp = req.send().await?;
             match resp.status().as_u16() {
                 401 if attempt == 0 => {
                     attempt += 1;
@@ -638,6 +674,42 @@ impl Api {
         Ok(())
     }
 
+    pub async fn devices(&self) -> Result<Vec<Device>> {
+        if let Some(d) = fake_devices() {
+            return Ok(d);
+        }
+        #[derive(Deserialize)]
+        struct Devices {
+            #[serde(default)]
+            devices: Vec<Device>,
+        }
+        Ok(self.get::<Devices>("me/player/devices").await?.devices)
+    }
+
+    /// Move playback to another device and start it there.
+    pub async fn transfer_playback(&self, device_id: &str) -> Result<()> {
+        if fake_devices().is_some() {
+            return Ok(());
+        }
+        self.send_body(reqwest::Method::PUT, "me/player", Some(&transfer_body(device_id))).await?;
+        Ok(())
+    }
+
+    /// Create an empty private playlist for the current user.
+    pub async fn create_playlist(&self, user_id: &str, name: &str) -> Result<Playlist> {
+        let body = serde_json::json!({ "name": name, "public": false });
+        let resp = match self.send_body(reqwest::Method::POST, "me/playlists", Some(&body)).await {
+            Ok(r) => r,
+            // Older API surface: the user-scoped endpoint.
+            Err(e) => {
+                log::info!("create playlist via me/playlists failed ({e:#}); trying users/{{id}}/playlists");
+                self.send_body(reqwest::Method::POST, &format!("users/{user_id}/playlists"), Some(&body)).await?
+            }
+        };
+        let bytes = resp.bytes().await?;
+        serde_json::from_slice(&bytes).context("decode created playlist")
+    }
+
     pub async fn image_bytes(&self, url: &str) -> Result<Vec<u8>> {
         Ok(self.http.get(url).send().await?.error_for_status()?.bytes().await?.to_vec())
     }
@@ -719,5 +791,31 @@ fn disk_cache_write<T: serde::Serialize>(key: &str, value: &T) {
     let tmp = path.with_extension("tmp");
     if std::fs::write(&tmp, bytes).is_ok() {
         let _ = std::fs::rename(tmp, path);
+    }
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::*;
+
+    #[test]
+    fn parses_devices_response() {
+        let json = r#"{"devices":[
+            {"id":"abc","is_active":true,"is_restricted":false,"name":"Riff","type":"Computer","volume_percent":70},
+            {"id":null,"is_active":false,"name":"Locked TV","type":"TV"}]}"#;
+        #[derive(Deserialize)]
+        struct R {
+            devices: Vec<Device>,
+        }
+        let r: R = serde_json::from_str(json).unwrap();
+        assert_eq!(r.devices.len(), 2);
+        assert!(r.devices[0].is_active && r.devices[0].is_this_device());
+        assert_eq!(r.devices[0].kind, "Computer");
+        assert!(r.devices[1].id.is_none() && !r.devices[1].is_this_device());
+    }
+
+    #[test]
+    fn transfer_body_plays_on_the_target() {
+        assert_eq!(transfer_body("d1").to_string(), r#"{"device_ids":["d1"],"play":true}"#);
     }
 }

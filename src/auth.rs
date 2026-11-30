@@ -57,6 +57,16 @@ pub const WEB_SCOPES: &[&str] = &[
     "user-read-private",
 ];
 
+/// Log out of the Web API: delete the cached token (and its refresh token) in
+/// `dir`. Returns whether a token file was there.
+pub fn delete_web_token_in(dir: &std::path::Path) -> std::io::Result<bool> {
+    match std::fs::remove_file(dir.join(format!("{WEB_CLIENT_ID}_token.json"))) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// The authorize URL of a login in progress, shown by the UI's login screen.
 #[derive(Clone)]
 pub struct PendingLogin {
@@ -380,5 +390,21 @@ mod tests {
                 std::fs::write(format!("{dir}/callback-{step}-{ok}.html"), html).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn logout_deletes_only_the_web_token() {
+        let dir = std::env::temp_dir().join(format!("riff-logout-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token = dir.join(format!("{}_token.json", super::WEB_CLIENT_ID));
+        let other = dir.join("snapshot.json");
+        std::fs::write(&token, b"{}").unwrap();
+        std::fs::write(&other, b"{}").unwrap();
+        assert!(super::delete_web_token_in(&dir).unwrap());
+        assert!(!token.exists());
+        assert!(other.exists(), "other cache files stay");
+        // Already logged out: not an error.
+        assert!(!super::delete_web_token_in(&dir).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

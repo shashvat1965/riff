@@ -22,6 +22,8 @@ use crate::ui::{LibraryUi, SearchUi};
 
 mod glue;
 
+mod popups;
+
 mod script;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -376,6 +378,11 @@ pub struct Root {
     /// Right panel shows the Queue instead of Now playing.
     pub queue_view: bool,
     pub menu: Option<crate::ui::menu::ContextMenu>,
+    /// Open popover (devices, page "...", library "+", avatar).
+    pub popup: Option<crate::ui::popup::Popup>,
+    /// The popover an outside click just closed, so the click on its own button doesn't reopen it.
+    popup_dismissed: Option<(&'static str, Instant)>,
+    pub devices: crate::ui::popup::DevicesUi,
     pub drag: Option<Drag>,
     pub seek_preview: Option<f32>,
     pub seek_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -429,6 +436,9 @@ impl Root {
             playback: Playback::new(),
             queue_view: false,
             menu: None,
+            popup: None,
+            popup_dismissed: None,
+            devices: crate::ui::popup::DevicesUi::new(),
             right_panel: true,
             drag: None,
             seek_preview: None,
@@ -445,6 +455,7 @@ impl Root {
         this.wire_library(window, cx);
         this.init_glue(cx);
         this.start(cx);
+        this.start_device_poll(cx);
         if let Some(shot) = crate::shot::config() {
             this.run_shot(shot, window, cx);
         }
