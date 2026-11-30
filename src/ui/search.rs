@@ -322,14 +322,28 @@ impl Root {
 
     /// "All": top result, the first songs, then a shelf per type.
     fn render_search_all(&mut self, results: &crate::api::SearchResults, cx: &mut Context<Self>) -> AnyElement {
-        // Top result: the first artist if its name matches, else the first track.
+        // Top result: the first artist if its name matches, else a Spotify-made
+        // playlist whose name matches (Daily Mix, Discover Weekly...), else the
+        // first track.
         let q = self.search_query.trim().to_lowercase();
         let top_artist = results.artists.first().filter(|a| a.name.to_lowercase().starts_with(&q)).cloned();
+        let top_mix = results
+            .playlists
+            .iter()
+            .find(|p| !q.is_empty() && p.owner.id == "spotify" && p.name.to_lowercase().starts_with(&q))
+            .cloned();
         let top_card = if let Some(a) = top_artist {
             let tile = Tile::artist(&a);
             let cover = self.tile_cover(&tile, px(92.), px(6.), cx);
             let route = tile.route.clone();
             top_result_card(cover, tile.title.clone(), "Artist".into())
+                .on_click(cx.listener(move |this, _, window, cx| this.navigate(route.clone(), window, cx)))
+                .into_any_element()
+        } else if let Some(p) = top_mix {
+            let tile = Tile::playlist(&p);
+            let cover = self.tile_cover(&tile, px(92.), px(6.), cx);
+            let route = tile.route.clone();
+            top_result_card(cover, tile.title.clone(), "Playlist • Spotify".into())
                 .on_click(cx.listener(move |this, _, window, cx| this.navigate(route.clone(), window, cx)))
                 .into_any_element()
         } else if let Some(t) = results.tracks.first().cloned() {

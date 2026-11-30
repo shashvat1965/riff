@@ -87,6 +87,15 @@ impl Tile {
             kind: TileKind::Playlist,
         }
     }
+    /// A Spotify-made playlist (Daily Mix, ...): its description underneath,
+    /// like the official app, since the owner is always Spotify.
+    pub fn mix(p: &Playlist) -> Self {
+        let desc = p.description.as_deref().map(strip_html).unwrap_or_default().trim().to_string();
+        Tile {
+            subtitle: if desc.is_empty() { "By Spotify".into() } else { desc.into() },
+            ..Tile::playlist(p)
+        }
+    }
     pub fn album(a: &Album) -> Self {
         let artist = a.artists.first().map(|a| a.name.clone()).unwrap_or_default();
         let year = a.release_date.as_deref().map(|d| d.get(..4).unwrap_or(d)).unwrap_or("");
@@ -176,6 +185,9 @@ pub struct HomeData {
     pub top_tracks: Vec<Track>,
     pub your_playlists: Vec<Tile>,
     pub saved_albums: Vec<Tile>,
+    /// Spotify's personal mixes (Daily Mix, Discover Weekly, ...); empty
+    /// without a shared login, which hides the row.
+    pub made_for_you: Vec<Tile>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -690,7 +702,7 @@ impl Root {
                 async move {
                     let t0 = Instant::now();
                     let t = |name: &'static str| move || log::info!("timing: refresh {name} +{} ms", t0.elapsed().as_millis());
-                    let (me, pl, al, ar, recent, top_artists, top_tracks, liked_count) = tokio::join!(
+                    let (me, pl, al, ar, recent, top_artists, top_tracks, liked_count, made) = tokio::join!(
                         async { let r = api.me().await; t("me")(); r },
                         async { let r = api.my_playlists().await; t("playlists")(); r },
                         async { let r = api.saved_albums().await; t("albums")(); r },
@@ -699,6 +711,7 @@ impl Root {
                         async { let r = api.top_artists().await; t("top_artists")(); r },
                         async { let r = api.top_tracks().await; t("top_tracks")(); r },
                         async { let r = api.liked_count().await; t("liked_count")(); r },
+                        async { let r = api.made_for_you().await; t("made_for_you")(); r },
                     );
                     anyhow::Ok(Snapshot {
                         me: me.ok(),
@@ -709,6 +722,14 @@ impl Root {
                         top_artists: top_artists.unwrap_or_else(|e| { log::warn!("top artists: {e:#}"); Vec::new() }),
                         top_tracks: top_tracks.unwrap_or_else(|e| { log::warn!("top tracks: {e:#}"); Vec::new() }),
                         liked_count: liked_count.ok(),
+                        // A failed refresh keeps the last list instead of blanking the row.
+                        made_for_you: made.unwrap_or_else(|e| {
+                            log::warn!("made for you: {e:#}");
+                            if std::env::var_os("RIFF_NO_SNAPSHOT").is_some() {
+                                return Vec::new();
+                            }
+                            Snapshot::load().map(|s| s.made_for_you).unwrap_or_default()
+                        }),
                     })
                 }
             })
@@ -913,6 +934,7 @@ impl Root {
             snap.recent.clone(),
             snap.top_artists.clone(),
             snap.top_tracks.clone(),
+            &snap.made_for_you,
         ));
         self.library = Load::Ready(tiles);
     }
@@ -1655,6 +1677,7 @@ fn build_home(
     recent: Vec<Track>,
     top_artists: Vec<Artist>,
     top_tracks: Vec<Track>,
+    made_for_you: &[Playlist],
 ) -> HomeData {
     // Recently played albums, de-duplicated, most recent first.
     let mut seen = HashSet::new();
@@ -1691,6 +1714,7 @@ fn build_home(
         top_tracks,
         your_playlists: library.iter().filter(|t| t.kind == TileKind::Playlist).cloned().collect(),
         saved_albums: saved_albums.iter().map(Tile::album).collect(),
+        made_for_you: made_for_you.iter().map(Tile::mix).collect(),
     }
 }
 
@@ -1913,6 +1937,9 @@ struct Snapshot {
     top_artists: Vec<Artist>,
     top_tracks: Vec<Track>,
     liked_count: Option<u32>,
+    /// Added later: older snapshot files don't have it.
+    #[serde(default)]
+    made_for_you: Vec<Playlist>,
 }
 
 impl Snapshot {

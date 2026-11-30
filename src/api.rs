@@ -255,6 +255,8 @@ pub struct Api {
     /// With your own client ID: the shared ID's saved login, used only where a
     /// Development-mode app is refused (tracks of playlists you don't own).
     shared: Option<Arc<TokenStore>>,
+    /// True while a client ID of your own (Development mode) is in use.
+    own_id: bool,
 }
 
 impl Api {
@@ -268,7 +270,27 @@ impl Api {
         let shared = (web_client_id() != WEB_CLIENT_ID
             && crate::auth::data_dir().join(format!("{WEB_CLIENT_ID}_token.json")).exists())
         .then(|| Arc::new(TokenStore::new(WEB_CLIENT_ID, WEB_SCOPES, http.clone())));
-        Self { http, tokens, pause_until: Arc::new(parking_lot::Mutex::new(None)), shared }
+        Self {
+            http,
+            tokens,
+            pause_until: Arc::new(parking_lot::Mutex::new(None)),
+            shared,
+            own_id: web_client_id() != WEB_CLIENT_ID,
+        }
+    }
+
+    /// An `Api` that uses the shared client ID's saved login, for what a
+    /// Development-mode app is refused: Spotify-made playlists and search for
+    /// them. `None` without that login (or when the shared ID is the one in use).
+    fn shared_api(&self) -> Option<Api> {
+        let shared = self.shared.clone()?;
+        Some(Api {
+            tokens: shared,
+            shared: None,
+            own_id: false,
+            pause_until: Arc::new(parking_lot::Mutex::new(None)),
+            ..self.clone()
+        })
     }
 
     pub fn http(&self) -> &reqwest::Client {
@@ -499,6 +521,25 @@ impl Api {
     }
 
     pub async fn playlist(&self, id: &str) -> Result<(Playlist, Vec<Track>)> {
+        match self.playlist_fetch(id).await {
+            // Your own (Development-mode) client ID gets 404 for Spotify-made
+            // playlists and 403 for the tracks of other people's. Redo the
+            // whole fetch with the shared ID's login, which has full access.
+            Err(e) if self.own_id && is_refused(&e) => match self.shared_api() {
+                Some(api) => {
+                    log::info!("playlist {id}: own client ID refused ({e:#}), using the shared ID");
+                    api.playlist_fetch(id).await
+                }
+                None => bail!(
+                    "Spotify only lets your own client ID open playlists you own or collaborate on, \
+                     not Spotify's own or other people's. To open them, clear the client ID in Settings."
+                ),
+            },
+            r => r,
+        }
+    }
+
+    async fn playlist_fetch(&self, id: &str) -> Result<(Playlist, Vec<Track>)> {
         let pl: Playlist = self
             .get(&format!("playlists/{id}?fields=id,name,description,images,owner,followers,snapshot_id,tracks.total"))
             .await?;
@@ -513,24 +554,7 @@ impl Api {
                 return Ok((pl, c.into_tracks()));
             }
         }
-        let raw: Vec<Value> = match self.playlist_items(id).await {
-            Ok(v) => v,
-            // Your own (Development-mode) client ID may only read tracks of
-            // playlists you own or collaborate on. Retry with the shared ID's
-            // login, which has full access.
-            Err(e) if format!("{e:#}").contains("403") => match &self.shared {
-                Some(shared) => {
-                    log::info!("playlist {id}: own client ID refused (403), using the shared ID");
-                    let api = Api { tokens: shared.clone(), shared: None, pause_until: Arc::new(parking_lot::Mutex::new(None)), ..self.clone() };
-                    api.playlist_items(id).await?
-                }
-                None => bail!(
-                    "Spotify only lets your own client ID read playlists you own or collaborate on. \
-                     To open other people's playlists, clear the client ID in Settings."
-                ),
-            },
-            Err(e) => return Err(e),
-        };
+        let raw: Vec<Value> = self.playlist_items(id).await?;
         let tracks: Vec<Track> = raw.into_iter().filter_map(parse_item).collect();
         if pl.snapshot_id.is_some() {
             let mut c = CachedTracks::new(&tracks);
@@ -638,7 +662,19 @@ impl Api {
         Ok(self.get::<Paging<Track>>("me/top/tracks?limit=50&time_range=medium_term").await?.items)
     }
 
+    /// Search. With a shared login it goes through that one, because only the
+    /// shared ID's results include Spotify-made playlists (Daily Mix, ...).
     pub async fn search(&self, q: &str) -> Result<SearchResults> {
+        if let Some(api) = self.shared_api() {
+            match api.search_with(q, 10).await {
+                Ok(r) => return Ok(r),
+                Err(e) => log::warn!("search via the shared ID failed ({e:#}), using your own"),
+            }
+        }
+        self.search_with(q, 10).await
+    }
+
+    async fn search_with(&self, q: &str, limit: u32) -> Result<SearchResults> {
         #[derive(Deserialize, Default)]
         struct Raw {
             #[serde(default)]
@@ -656,7 +692,7 @@ impl Api {
         }
         let url = url::Url::parse_with_params(
             &format!("{BASE}search"),
-            &[("q", q), ("type", "track,artist,album,playlist"), ("limit", "10")],
+            &[("q", q), ("type", "track,artist,album,playlist"), ("limit", &limit.to_string())],
         )?;
         let raw: Raw = self.get(url.as_str()).await?;
         Ok(SearchResults {
@@ -665,6 +701,63 @@ impl Api {
             albums: items(raw.albums),
             playlists: items(raw.playlists),
         })
+    }
+
+    /// Spotify's personal mixes for the "Made For You" row, in Home order.
+    /// Each is found by searching its name (only Spotify-owned hits count).
+    /// Needs the shared ID: your own Development-mode ID never sees them, so
+    /// without a shared login this is empty and makes no requests.
+    pub async fn made_for_you(&self) -> Result<Vec<Playlist>> {
+        let api = match self.shared_api() {
+            Some(a) => a,
+            None if self.own_id => return Ok(Vec::new()),
+            None => self.clone(),
+        };
+        let results = futures::future::join_all(MADE_FOR_YOU_QUERIES.iter().map(|(_, searches)| {
+            let api = &api;
+            async move {
+                let hits = futures::future::join_all(searches.iter().map(|q| api.search_playlists(q))).await;
+                let mut all = Vec::new();
+                let mut err = None;
+                for h in hits {
+                    match h {
+                        Ok(v) => all.extend(v),
+                        Err(e) => err = Some(e),
+                    }
+                }
+                // Partial results are fine; fail only when nothing came back.
+                match (all.is_empty(), err) {
+                    (true, Some(e)) => Err(e),
+                    _ => anyhow::Ok(all),
+                }
+            }
+        }))
+        .await;
+        let mut ok = Vec::new();
+        let mut last_err = None;
+        for ((name, _), r) in MADE_FOR_YOU_QUERIES.iter().zip(results) {
+            match r {
+                Ok(items) => ok.push(pick_made_for_you(name, items)),
+                Err(e) => {
+                    log::warn!("made for you: search {name:?}: {e:#}");
+                    last_err = Some(e);
+                }
+            }
+        }
+        match (ok.iter().all(Vec::is_empty), last_err) {
+            (true, Some(e)) => Err(e),
+            _ => Ok(dedupe_playlists(ok.into_iter().flatten().collect())),
+        }
+    }
+
+    async fn search_playlists(&self, q: &str) -> Result<Vec<Playlist>> {
+        #[derive(Deserialize)]
+        struct Raw {
+            playlists: Paging<Value>,
+        }
+        let url = url::Url::parse_with_params(&format!("{BASE}search"), &[("q", q), ("type", "playlist"), ("limit", "10")])?;
+        let raw: Raw = self.get(url.as_str()).await?;
+        Ok(raw.playlists.items.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect())
     }
 
     /// Browse categories (the "Browse all" tiles). May be restricted for
@@ -759,6 +852,75 @@ fn parse_item(mut v: Value) -> Option<Track> {
     Some(track)
 }
 
+/// True when Spotify refused a playlist read the way a Development-mode app
+/// is refused: 404 for Spotify-made playlists, 403 for other people's tracks.
+fn is_refused(e: &anyhow::Error) -> bool {
+    let s = format!("{e:#}");
+    s.contains(" -> 403") || s.contains(" -> 404")
+}
+
+/// What to find, in the order the tiles appear on Home: (the name we pick by,
+/// the searches that surface it). Search for "Daily Mix" alone often leaves out
+/// Daily Mix 1, so it also searches "Daily Mix 1" and merges both.
+const MADE_FOR_YOU_QUERIES: [(&str, &[&str]); 7] = [
+    ("Daily Mix", &["Daily Mix", "Daily Mix 1"]),
+    ("Discover Weekly", &["Discover Weekly"]),
+    ("Release Radar", &["Release Radar"]),
+    ("daylist", &["daylist"]),
+    ("On Repeat", &["On Repeat"]),
+    ("Repeat Rewind", &["Repeat Rewind"]),
+    ("Your Top Songs", &["Your Top Songs"]),
+];
+
+/// The playlists a query is really after: Spotify-owned only, and only the
+/// best name match (search also returns look-alikes such as "Repeat Rewind"
+/// for "On Repeat" or other users' "Daily Mix" copies).
+/// - "Daily Mix": every "Daily Mix N" (N up to 6), by number.
+/// - "Your Top Songs": the newest "Your Top Songs 20xx".
+/// - anything else: the playlist with exactly that name.
+fn pick_made_for_you(query: &str, items: Vec<Playlist>) -> Vec<Playlist> {
+    let q = query.to_lowercase();
+    let mut mine: Vec<(u32, Playlist)> = items
+        .into_iter()
+        .filter(|p| p.owner.id == "spotify")
+        .filter_map(|p| {
+            let name = p.name.trim().to_lowercase();
+            let rank = match q.as_str() {
+                "daily mix" | "your top songs" => {
+                    let n: u32 = name.strip_prefix(q.as_str())?.trim().parse().ok()?;
+                    if q == "daily mix" && !(1..=6).contains(&n) {
+                        return None;
+                    }
+                    if q == "your top songs" && !(2000..=2999).contains(&n) {
+                        return None;
+                    }
+                    n
+                }
+                _ => (name == q).then_some(0)?,
+            };
+            Some((rank, p))
+        })
+        .collect();
+    match q.as_str() {
+        "daily mix" => {
+            mine.sort_by_key(|(n, _)| *n); // stable: the first hit per number wins
+            mine.dedup_by_key(|(n, _)| *n);
+        }
+        "your top songs" => {
+            mine.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+            mine.truncate(1);
+        }
+        _ => mine.truncate(1),
+    }
+    mine.into_iter().map(|(_, p)| p).collect()
+}
+
+/// Drop repeated playlists (same id), keeping the first.
+pub fn dedupe_playlists(items: Vec<Playlist>) -> Vec<Playlist> {
+    let mut seen = std::collections::HashSet::new();
+    items.into_iter().filter(|p| seen.insert(p.id.clone())).collect()
+}
+
 // ---- on-disk page cache (~/Library/Caches/riff/pages) ----
 
 /// `added_at` is `serde(skip)` on Track (it is not API model data), so the
@@ -842,5 +1004,91 @@ mod device_tests {
     #[test]
     fn transfer_body_plays_on_the_target() {
         assert_eq!(transfer_body("d1").to_string(), r#"{"device_ids":["d1"],"play":true}"#);
+    }
+}
+
+#[cfg(test)]
+mod made_for_you_tests {
+    use super::*;
+
+    fn pl(id: &str, name: &str, owner: &str) -> Playlist {
+        Playlist {
+            id: id.into(),
+            name: name.into(),
+            description: None,
+            images: None,
+            owner: Owner { id: owner.into(), display_name: None },
+            tracks: None,
+            items: None,
+            followers: None,
+            snapshot_id: None,
+        }
+    }
+    fn names(v: &[Playlist]) -> Vec<&str> {
+        v.iter().map(|p| p.name.as_str()).collect()
+    }
+
+    #[test]
+    fn daily_mixes_are_ordered_and_only_spotifys() {
+        let items = vec![
+            pl("a3", "Daily Mix 3", "spotify"),
+            pl("x1", "Daily Mix 1", "someone"),
+            pl("a1", "Daily Mix 1", "spotify"),
+            pl("a1b", "Daily Mix 1", "spotify"),
+            pl("a2", "Daily Mix 2", "spotify"),
+            pl("a9", "Daily Mix 9", "spotify"),
+            pl("z", "Daily Mix Throwbacks", "spotify"),
+        ];
+        let got = pick_made_for_you("Daily Mix", items);
+        assert_eq!(names(&got), ["Daily Mix 1", "Daily Mix 2", "Daily Mix 3"]);
+        assert_eq!(got[0].id, "a1");
+    }
+
+    #[test]
+    fn exact_name_beats_lookalikes() {
+        let items = vec![
+            pl("r", "Repeat Rewind", "spotify"),
+            pl("f", "On Repeat", "someone"),
+            pl("o", "On Repeat", "spotify"),
+            pl("o2", "on repeat", "spotify"),
+        ];
+        let got = pick_made_for_you("On Repeat", items);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].id, "o");
+        assert!(pick_made_for_you("daylist", vec![pl("d", "daylist", "other")]).is_empty());
+    }
+
+    #[test]
+    fn top_songs_keeps_the_newest_year() {
+        let items = vec![
+            pl("a", "Your Top Songs 2023", "spotify"),
+            pl("b", "Your Top Songs 2025", "spotify"),
+            pl("c", "Your Top Songs 2024", "spotify"),
+            pl("d", "Your Top Songs 2026", "someone"),
+            pl("e", "Your Top Songs", "spotify"),
+        ];
+        let got = pick_made_for_you("Your Top Songs", items);
+        assert_eq!(names(&got), ["Your Top Songs 2025"]);
+    }
+
+    #[test]
+    fn queries_run_in_home_order_and_dedupe_by_id() {
+        let order: Vec<&str> = MADE_FOR_YOU_QUERIES.iter().map(|(n, _)| *n).collect();
+        assert_eq!(
+            order,
+            ["Daily Mix", "Discover Weekly", "Release Radar", "daylist", "On Repeat", "Repeat Rewind", "Your Top Songs"]
+        );
+        // Daily Mix 1 only shows up when it is searched for by number.
+        assert!(MADE_FOR_YOU_QUERIES[0].1.contains(&"Daily Mix 1"));
+        let all = vec![pl("a", "Daily Mix 1", "spotify"), pl("b", "Release Radar", "spotify"), pl("a", "Daily Mix 1", "spotify")];
+        assert_eq!(names(&dedupe_playlists(all)), ["Daily Mix 1", "Release Radar"]);
+    }
+
+    #[test]
+    fn refusals_are_403_and_404_only() {
+        assert!(is_refused(&anyhow!("GET playlists/x -> 404 Not Found: {{}}")));
+        assert!(is_refused(&anyhow!("GET playlists/x/tracks -> 403 Forbidden: {{}}")));
+        assert!(!is_refused(&anyhow!("GET playlists/x -> 429 Too Many Requests")));
+        assert!(!is_refused(&anyhow!("GET playlists/x -> 500")));
     }
 }

@@ -125,8 +125,9 @@ pub(super) fn centered_message(title: &str, detail: Option<String>) -> AnyElemen
 }
 
 /// Home sections in display order: (route key, heading).
-const HOME_SECTIONS: [(&str, &str); 5] = [
+const HOME_SECTIONS: [(&str, &str); 6] = [
     ("recent", "Jump back in"),
+    ("made-for-you", "Made For You"),
     ("top-artists", "Your top artists"),
     ("playlists", "Your playlists"),
     ("albums", "Albums you saved"),
@@ -136,6 +137,7 @@ const HOME_SECTIONS: [(&str, &str); 5] = [
 fn home_tiles(h: &HomeData, key: &str) -> Vec<Tile> {
     match key {
         "recent" => h.recent.clone(),
+        "made-for-you" => h.made_for_you.clone(),
         "top-artists" => h.top_artists.clone(),
         "playlists" => h.your_playlists.clone(),
         "albums" => h.saved_albums.clone(),
