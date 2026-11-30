@@ -20,6 +20,28 @@ use sha2::{Digest, Sha256};
 pub const STREAM_CLIENT_ID: &str = "65b708073fc0480ea92a077233ca87bd";
 pub const WEB_CLIENT_ID: &str = "d420a117a32841c2b3474932e49fb54b";
 /// Each client id only accepts the redirect URI it was registered with.
+/// The Web API client id: your own Spotify app's id if configured (its own
+/// rate-limit quota; register redirect URI http://127.0.0.1:8989/login), else
+/// the widely shared ncspot id. Set via `RIFF_CLIENT_ID` or a one-line file
+/// `data_dir()/client_id`.
+pub fn web_client_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        let custom = std::env::var("RIFF_CLIENT_ID")
+            .ok()
+            .or_else(|| std::fs::read_to_string(data_dir().join("client_id")).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| s.len() == 32 && s.chars().all(|c| c.is_ascii_hexdigit()));
+        match custom {
+            Some(id) => {
+                log::info!("auth: using your own Spotify client id");
+                id
+            }
+            None => WEB_CLIENT_ID.to_string(),
+        }
+    })
+}
+
 fn redirect_uri(client_id: &str) -> &'static str {
     if client_id == WEB_CLIENT_ID {
         "http://127.0.0.1:8989/ncspot_login"
@@ -60,11 +82,20 @@ pub const WEB_SCOPES: &[&str] = &[
 /// Log out of the Web API: delete the cached token (and its refresh token) in
 /// `dir`. Returns whether a token file was there.
 pub fn delete_web_token_in(dir: &std::path::Path) -> std::io::Result<bool> {
-    match std::fs::remove_file(dir.join(format!("{WEB_CLIENT_ID}_token.json"))) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
+    // Remove the token for the shared id and for a custom id, if any.
+    let mut removed = false;
+    let mut ids = vec![WEB_CLIENT_ID.to_string()];
+    if let Ok(custom) = std::fs::read_to_string(dir.join("client_id")) {
+        ids.push(custom.trim().to_string());
     }
+    for id in ids {
+        match std::fs::remove_file(dir.join(format!("{id}_token.json"))) {
+            Ok(()) => removed = true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(removed)
 }
 
 /// The authorize URL of a login in progress, shown by the UI's login screen.

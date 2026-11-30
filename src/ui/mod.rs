@@ -135,7 +135,12 @@ impl Root {
         let on_home = *self.route() == Route::Home;
         let searching = self.search_focus.is_focused(window);
         let query = self.search_query.clone();
-        let avatar = self.me.as_ref().and_then(|m| crate::api::pick_image(&m.images, 64));
+        // RIFF_DEMO (README screenshots): no profile photo, just the initial.
+        let avatar = if std::env::var_os("RIFF_DEMO").is_some() {
+            None
+        } else {
+            self.me.as_ref().and_then(|m| crate::api::pick_image(&m.images, 64))
+        };
         let initial: SharedString = self
             .me_name()
             .chars()

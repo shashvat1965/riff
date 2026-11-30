@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::auth::{TokenStore, WEB_CLIENT_ID, WEB_SCOPES};
+use crate::auth::{TokenStore, WEB_SCOPES, web_client_id};
 
 const BASE: &str = "https://api.spotify.com/v1/";
 
@@ -260,7 +260,7 @@ impl Api {
             .timeout(Duration::from_secs(20))
             .build()
             .expect("http client");
-        let tokens = Arc::new(TokenStore::new(WEB_CLIENT_ID, WEB_SCOPES, http.clone()));
+        let tokens = Arc::new(TokenStore::new(web_client_id(), WEB_SCOPES, http.clone()));
         Self { http, tokens, pause_until: Arc::new(parking_lot::Mutex::new(None)) }
     }
 
