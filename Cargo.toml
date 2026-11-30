@@ -39,3 +39,8 @@ debug = false
 
 [profile.dev]
 opt-level = 1
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 4

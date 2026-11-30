@@ -89,8 +89,20 @@ pub fn shot_play_uri() -> Option<String> {
 
 fn main() {
     START.get_or_init(std::time::Instant::now);
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("riff=info,librespot=warn"))
-        .init();
+    let mut logger = env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("riff=info,librespot=warn"),
+    );
+    // Launched from Finder/Dock there is no terminal: log to ~/Library/Logs/Riff.
+    use std::io::IsTerminal as _;
+    if !std::io::stderr().is_terminal() && std::env::var_os("RIFF_SHOT").is_none() {
+        if let Some(dir) = dirs::home_dir().map(|h| h.join("Library/Logs/Riff")) {
+            let _ = std::fs::create_dir_all(&dir);
+            if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("riff.log")) {
+                logger.target(env_logger::Target::Pipe(Box::new(f)));
+            }
+        }
+    }
+    logger.init();
     // Start tokio before the UI so backend calls never wait on it.
     rt::runtime();
 
