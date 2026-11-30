@@ -80,6 +80,13 @@ pub fn mark(label: &str) {
     log::info!("timing: {label} at {ms} ms");
 }
 
+/// `RIFF_PLAY=<spotify:track:uri>`, honoured only together with RIFF_SHOT:
+/// plays that track silently (volume 0) so playback can be verified headlessly.
+pub fn shot_play_uri() -> Option<String> {
+    std::env::var_os("RIFF_SHOT")?;
+    std::env::var("RIFF_PLAY").ok().filter(|u| !u.is_empty())
+}
+
 fn main() {
     START.get_or_init(std::time::Instant::now);
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("riff=info,librespot=warn"))

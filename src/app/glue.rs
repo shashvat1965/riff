@@ -139,6 +139,10 @@ impl Root {
     // -------------------------------------------------------- persistence
 
     fn restore_state(&mut self) {
+        // Headless shot runs start empty unless RIFF_PLAY asks for playback.
+        if std::env::var_os("RIFF_SHOT").is_some() && crate::shot_play_uri().is_none() {
+            return;
+        }
         let Some(s) = persist::load() else { return };
         let pb = &mut self.playback;
         pb.volume = s.volume;
@@ -212,6 +216,10 @@ impl Root {
     /// Engine just became ready: put the restored (or pre-clicked) track into
     /// librespot at its position, paused unless the user already pressed play.
     pub(super) fn on_engine_ready(&mut self) {
+        if let (Some(uri), EngineState::Ready(e)) = (crate::shot_play_uri(), &self.engine) {
+            e.load(&uri, true, 0);
+            return;
+        }
         let Some(track) = self.playback.current() else { return };
         let uri = track.uri.clone();
         let pos = self.playback.position_ms() as u32;
