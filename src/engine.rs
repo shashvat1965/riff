@@ -373,8 +373,27 @@ impl Drop for SoloistBackend {
     }
 }
 
+/// The track URI an event reports. Soloist sends `"uri": ""` while it
+/// resumes a session; that's "unknown", not a track change (treating it as one
+/// faked an end-of-track and skipped the song).
 fn uri_of(v: &Value) -> Option<String> {
-    v.get("item").and_then(|i| i.get("uri")).and_then(|u| u.as_str()).map(str::to_string)
+    v.get("item")
+        .and_then(|i| i.get("uri"))
+        .and_then(|u| u.as_str())
+        .filter(|u| !u.is_empty())
+        .map(str::to_string)
+}
+
+#[cfg(test)]
+mod uri_tests {
+    #[test]
+    fn empty_uri_is_no_track() {
+        assert_eq!(super::uri_of(&serde_json::json!({"item": {"uri": ""}})), None);
+        assert_eq!(
+            super::uri_of(&serde_json::json!({"item": {"uri": "spotify:track:x"}})).as_deref(),
+            Some("spotify:track:x")
+        );
+    }
 }
 
 /// Map one Soloist WebSocket event onto librespot-style player events.
@@ -440,6 +459,10 @@ fn translate(v: &Value, st: &Mutex<SolState>, tx: &UnboundedSender<PlayerEvent>,
                 }
             }
         }
+        // Until Riff is the active device, Soloist reports the account's
+        // session (e.g. the last track some other app left paused), not what
+        // Riff restored. Don't let that overwrite Riff's track or position.
+        "playback_changed" | "position_sync" if !s.active => {}
         "playback_changed" => {
             let status = v.get("status").and_then(|x| x.as_str()).unwrap_or("").to_string();
             let was = std::mem::replace(&mut s.status, status.clone());
