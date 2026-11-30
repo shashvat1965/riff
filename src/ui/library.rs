@@ -586,6 +586,7 @@ impl Root {
 
         let row = div()
             .id(("lib-row", ix))
+            .w_full()
             .group("lib-row")
             .flex()
             .items_center()
