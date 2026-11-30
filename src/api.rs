@@ -4,12 +4,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::auth::{TokenStore, WEB_SCOPES, web_client_id};
+use crate::auth::{TokenStore, WEB_CLIENT_ID, WEB_SCOPES, web_client_id};
 
 const BASE: &str = "https://api.spotify.com/v1/";
 
@@ -252,6 +252,9 @@ pub struct Api {
     /// Set after a 429: every request waits until then, so paged fetches
     /// back off together instead of each retrying on its own.
     pause_until: Arc<parking_lot::Mutex<Option<std::time::Instant>>>,
+    /// With your own client ID: the shared ID's saved login, used only where a
+    /// Development-mode app is refused (tracks of playlists you don't own).
+    shared: Option<Arc<TokenStore>>,
 }
 
 impl Api {
@@ -261,7 +264,11 @@ impl Api {
             .build()
             .expect("http client");
         let tokens = Arc::new(TokenStore::new(web_client_id(), WEB_SCOPES, http.clone()));
-        Self { http, tokens, pause_until: Arc::new(parking_lot::Mutex::new(None)) }
+        // Only an existing login: never start a browser login just for this.
+        let shared = (web_client_id() != WEB_CLIENT_ID
+            && crate::auth::data_dir().join(format!("{WEB_CLIENT_ID}_token.json")).exists())
+        .then(|| Arc::new(TokenStore::new(WEB_CLIENT_ID, WEB_SCOPES, http.clone())));
+        Self { http, tokens, pause_until: Arc::new(parking_lot::Mutex::new(None)), shared }
     }
 
     pub fn http(&self) -> &reqwest::Client {
@@ -327,6 +334,14 @@ impl Api {
             }
         }
         Err(anyhow!("{method} {url}: gave up after retries"))
+    }
+
+    async fn playlist_items(&self, id: &str) -> Result<Vec<Value>> {
+        match self.get_all(&format!("playlists/{id}/tracks?limit=100"), 3000).await {
+            Ok(v) => Ok(v),
+            // Newer API naming.
+            Err(_) => self.get_all(&format!("playlists/{id}/items?limit=100"), 3000).await,
+        }
     }
 
     async fn get<T: DeserializeOwned>(&self, url: &str) -> Result<T> {
@@ -498,13 +513,23 @@ impl Api {
                 return Ok((pl, c.into_tracks()));
             }
         }
-        let raw: Vec<Value> = match self
-            .get_all(&format!("playlists/{id}/tracks?limit=100"), 3000)
-            .await
-        {
+        let raw: Vec<Value> = match self.playlist_items(id).await {
             Ok(v) => v,
-            // Newer API naming.
-            Err(_) => self.get_all(&format!("playlists/{id}/items?limit=100"), 3000).await?,
+            // Your own (Development-mode) client ID may only read tracks of
+            // playlists you own or collaborate on. Retry with the shared ID's
+            // login, which has full access.
+            Err(e) if format!("{e:#}").contains("403") => match &self.shared {
+                Some(shared) => {
+                    log::info!("playlist {id}: own client ID refused (403), using the shared ID");
+                    let api = Api { tokens: shared.clone(), shared: None, pause_until: Arc::new(parking_lot::Mutex::new(None)), ..self.clone() };
+                    api.playlist_items(id).await?
+                }
+                None => bail!(
+                    "Spotify only lets your own client ID read playlists you own or collaborate on. \
+                     To open other people's playlists, clear the client ID in Settings."
+                ),
+            },
+            Err(e) => return Err(e),
         };
         let tracks: Vec<Track> = raw.into_iter().filter_map(parse_item).collect();
         if pl.snapshot_id.is_some() {
