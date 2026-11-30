@@ -13,21 +13,21 @@ use crate::auth::{TokenStore, WEB_CLIENT_ID, WEB_SCOPES};
 
 const BASE: &str = "https://api.spotify.com/v1/";
 
-#[derive(Clone, Debug, Deserialize, Default)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize, Default)]
 pub struct Image {
     pub url: String,
     #[serde(default)]
     pub width: Option<u32>,
 }
 
-#[derive(Clone, Debug, Deserialize, Default)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize, Default)]
 pub struct ArtistRef {
     #[serde(default)]
     pub id: Option<String>,
     pub name: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Default)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize, Default)]
 pub struct AlbumRef {
     #[serde(default)]
     pub id: Option<String>,
@@ -42,7 +42,7 @@ pub struct AlbumRef {
     pub artists: Vec<ArtistRef>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
 pub struct Track {
     #[serde(default)]
     pub id: Option<String>,

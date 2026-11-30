@@ -212,6 +212,7 @@ impl Root {
                     .child(
                         div()
                             .id("search-box")
+                            .key_context("Search")
                             .track_focus(&self.search_focus)
                             .w(px(474.))
                             .h(px(48.))
@@ -324,20 +325,9 @@ impl Root {
     fn on_root_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
         match (ks.key.as_str(), ks.modifiers.platform) {
-            ("space", false) => self.toggle_play(cx),
-            ("right", true) => self.next(false, cx),
-            ("left", true) => self.previous(cx),
             ("k", true) | ("l", true) => self.navigate(Route::Search, window, cx),
             ("[", true) => self.back(cx),
             ("]", true) => self.forward(cx),
-            ("up", true) => {
-                let v = self.playback.volume + 0.1;
-                self.set_volume(v, cx)
-            }
-            ("down", true) => {
-                let v = self.playback.volume - 0.1;
-                self.set_volume(v, cx)
-            }
             _ => {}
         }
     }
@@ -408,6 +398,7 @@ impl Render for Root {
 
         div()
             .id("root")
+            .key_context("Root")
             .track_focus(&self.root_focus)
             .on_key_down(cx.listener(Self::on_root_key))
             .on_mouse_move(cx.listener(Self::on_drag_move))
