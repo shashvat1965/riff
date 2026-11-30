@@ -19,10 +19,10 @@ pub enum RowSource {
 }
 
 #[derive(Clone, Copy)]
-struct RowCols {
-    cover: bool,
-    album: bool,
-    added: bool,
+pub(super) struct RowCols {
+    pub(super) cover: bool,
+    pub(super) album: bool,
+    pub(super) added: bool,
 }
 
 fn header_color(c: Option<Hsla>) -> Hsla {
@@ -37,7 +37,7 @@ fn with_alpha(c: Hsla, a: f32) -> Hsla {
     Hsla { a, ..c }
 }
 
-fn centered_message(title: &str, detail: Option<String>) -> AnyElement {
+pub(super) fn centered_message(title: &str, detail: Option<String>) -> AnyElement {
     div()
         .size_full()
         .flex()
@@ -247,7 +247,7 @@ impl Root {
             .into_any_element()
     }
 
-    fn render_card_section(&mut self, sec_ix: usize, title: &str, tiles: &[Tile], cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_card_section(&mut self, sec_ix: usize, title: &str, tiles: &[Tile], cx: &mut Context<Self>) -> AnyElement {
         let mut row = div().flex().gap_1().overflow_hidden().mx(px(-12.));
         for (i, tile) in tiles.iter().take(10).enumerate() {
             row = row.child(self.render_card(sec_ix * 100 + i, tile.clone(), cx));
@@ -803,123 +803,9 @@ impl Root {
             })
             .into_any_element()
     }
-
-    // -------------------------------------------------------------- search
-
-    fn render_search(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let results = match &self.search {
-            None => {
-                return centered_message(
-                    "Search Spotify",
-                    Some("Find songs, artists, albums and playlists.".into()),
-                );
-            }
-            Some(Load::Loading) => return centered_message("", None),
-            Some(Load::Failed(e)) => return centered_message("Search failed", Some(e.clone())),
-            Some(Load::Ready(r)) => r.clone(),
-        };
-        if results.tracks.is_empty() && results.artists.is_empty() && results.albums.is_empty() {
-            return centered_message(&format!("No results found for \"{}\"", self.search_query), None);
-        }
-
-        // Top result: the first artist if its name matches, else the first track.
-        let q = self.search_query.trim().to_lowercase();
-        let top_artist = results.artists.first().filter(|a| a.name.to_lowercase().starts_with(&q)).cloned();
-        let top_card = if let Some(a) = top_artist {
-            let tile = Tile::artist(&a);
-            let cover = self.tile_cover(&tile, px(92.), px(6.), cx);
-            let route = tile.route.clone();
-            top_result_card(cover, tile.title.clone(), "Artist".into())
-                .on_click(cx.listener(move |this, _, window, cx| this.navigate(route.clone(), window, cx)))
-                .into_any_element()
-        } else if let Some(t) = results.tracks.first().cloned() {
-            let cover = self.cover(t.image(300).as_deref(), px(92.), px(6.), false, cx);
-            top_result_card(cover, t.name.clone().into(), format!("Song • {}", t.artist_names()).into())
-                .on_click(cx.listener(move |this, _, _, cx| this.play_from(&RowSource::Search, 0, cx)))
-                .into_any_element()
-        } else {
-            div().into_any_element()
-        };
-
-        let cols = RowCols { cover: true, album: false, added: false };
-        let mut songs = div().flex().flex_col().mx(px(-24.));
-        for (i, t) in results.tracks.iter().take(4).enumerate() {
-            songs = songs.child(self.render_track_row(RowSource::Search, i, t, cols, cx));
-        }
-
-        let mut page = div()
-            .flex()
-            .flex_col()
-            .gap_8()
-            .p_6()
-            .child(
-                div()
-                    .flex()
-                    .gap_6()
-                    .child(
-                        div()
-                            .w(px(420.))
-                            .flex_none()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(div().text_2xl().font_weight(FontWeight::BOLD).child("Top result"))
-                            .child(top_card),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(div().text_2xl().font_weight(FontWeight::BOLD).child("Songs"))
-                            .child(songs),
-                    ),
-            );
-        let sections: Vec<(&str, Vec<Tile>)> = vec![
-            ("Artists", results.artists.iter().map(Tile::artist).collect()),
-            ("Albums", results.albums.iter().map(Tile::album).collect()),
-            ("Playlists", results.playlists.iter().map(Tile::playlist).collect()),
-        ];
-        for (i, (title, tiles)) in sections.into_iter().enumerate() {
-            if !tiles.is_empty() {
-                page = page.child(self.render_card_section(20 + i, title, &tiles, cx));
-            }
-        }
-        div()
-            .id("search-scroll")
-            .size_full()
-            .overflow_y_scroll()
-            .child(page)
-            .into_any_element()
-    }
 }
 
-fn top_result_card(cover: AnyElement, title: SharedString, subtitle: SharedString) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id("top-result")
-        .h(px(232.))
-        .p_5()
-        .rounded_lg()
-        .bg(theme::elevated())
-        .hover(|s| s.bg(theme::highlight()))
-        .cursor_pointer()
-        .flex()
-        .flex_col()
-        .gap_5()
-        .child(cover)
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(div().text_3xl().font_weight(FontWeight::BOLD).truncate().child(title))
-                .child(div().text_sm().text_color(theme::subdued()).child(subtitle)),
-        )
-}
-
-fn table_header(cols: RowCols) -> AnyElement {
+pub(super) fn table_header(cols: RowCols) -> AnyElement {
     div()
         .h(px(36.))
         .mx_6()

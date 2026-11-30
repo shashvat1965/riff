@@ -180,6 +180,13 @@ pub struct SearchResults {
     pub playlists: Vec<Playlist>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct BrowseCategory {
+    pub name: String,
+    #[serde(default)]
+    pub icons: Vec<Image>,
+}
+
 /// Smallest image at least `min_width` wide (falls back to the largest).
 pub fn pick_image(images: &[Image], min_width: u32) -> Option<String> {
     let mut sorted: Vec<&Image> = images.iter().collect();
@@ -403,6 +410,21 @@ impl Api {
             albums: items(raw.albums),
             playlists: items(raw.playlists),
         })
+    }
+
+    /// Browse categories (the "Browse all" tiles). May be restricted for
+    /// some apps; callers fall back to a static list.
+    pub async fn browse_categories(&self) -> Result<Vec<BrowseCategory>> {
+        #[derive(Deserialize)]
+        struct Wrap {
+            categories: Paging<Value>,
+        }
+        let w: Wrap = self.get("browse/categories?limit=50").await?;
+        Ok(w.categories
+            .items
+            .into_iter()
+            .filter_map(|v| serde_json::from_value(v).ok())
+            .collect())
     }
 
     pub async fn set_saved(&self, track_id: &str, saved: bool) -> Result<()> {
