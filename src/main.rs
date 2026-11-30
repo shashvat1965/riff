@@ -8,6 +8,7 @@ mod menus;
 mod persist;
 mod rt;
 mod shot;
+mod soloist;
 mod theme;
 mod ui;
 
@@ -103,6 +104,14 @@ fn main() {
         }
     }
     logger.init();
+    // Soloist probe: spawn Soloist, dump its websocket events, optionally play a
+    // track silently, then exit. Used to verify the integration against the real
+    // binary.  RIFF_SOLOIST_PROBE=1  [RIFF_PLAY=spotify:track:...]
+    if std::env::var_os("RIFF_SOLOIST_PROBE").is_some() {
+        rt::runtime().block_on(soloist_probe());
+        return;
+    }
+
     // Start tokio before the UI so backend calls never wait on it.
     rt::runtime();
 
@@ -153,4 +162,41 @@ fn main() {
             cx.activate(true);
         }
     });
+}
+
+async fn soloist_probe() {
+    let play = std::env::var("RIFF_PLAY").ok().filter(|u| !u.is_empty());
+    let secs: u64 = std::env::var("RIFF_PROBE_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
+    let (sol, mut events) = match soloist::Soloist::start().await {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("soloist probe: {e:#}");
+            return;
+        }
+    };
+    log::info!("soloist probe: connected, listening {secs}s");
+    sol.get_state();
+    if let Some(uri) = play {
+        // Silent verification: start muted, then play.
+        sol.set_volume(0);
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        log::info!("soloist probe: play {uri}");
+        sol.play_uri(&uri);
+    }
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(secs);
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => break,
+            ev = events.recv() => match ev {
+                Some(v) => {
+                    let ty = v.get("type").and_then(|t| t.as_str()).unwrap_or("?");
+                    // Print the full JSON of each event so the mapping can be built.
+                    log::info!("EVENT {ty}: {}", serde_json::to_string(&v).unwrap_or_default());
+                }
+                None => { log::warn!("soloist probe: event stream ended"); break; }
+            }
+        }
+    }
+    sol.shutdown().await;
+    log::info!("soloist probe: done");
 }

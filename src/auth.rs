@@ -80,9 +80,12 @@ impl Drop for ClearPending {
 }
 
 pub fn data_dir() -> PathBuf {
-    let dir = dirs::data_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("riff");
+    // RIFF_DATA_DIR redirects the login/cache elsewhere (used to test a second
+    // account without disturbing the normal install).
+    let dir = match std::env::var_os("RIFF_DATA_DIR") {
+        Some(d) => PathBuf::from(d),
+        None => dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("riff"),
+    };
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
