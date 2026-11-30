@@ -506,86 +506,103 @@ impl Root {
     }
 
     fn load_initial(&mut self, cx: &mut Context<Self>) {
+        // 1. Instant: last session's library/home from disk (refreshed below).
+        if let Some(snap) = Snapshot::load() {
+            self.apply_snapshot(&snap);
+            cx.notify();
+        }
+
+        // 2. Everything needed for the first screen, fetched concurrently.
         let api = self.api.clone();
         cx.spawn(async move |this, cx| {
-            let me = rt::run({
-                let api = api.clone();
-                async move { api.me().await }
-            })
-            .await;
-            this.update(cx, |this, cx| {
-                this.me = me.ok();
-                cx.notify();
-            })
-            .ok();
-
-            let lib = rt::run({
+            let fetched = rt::run({
                 let api = api.clone();
                 async move {
-                    let (pl, al, ar, liked) = tokio::join!(
+                    let (me, pl, al, ar, recent, top_artists, top_tracks, liked_count) = tokio::join!(
+                        api.me(),
                         api.my_playlists(),
                         api.saved_albums(),
                         api.followed_artists(),
-                        api.liked_tracks()
+                        api.recently_played(),
+                        api.top_artists(),
+                        api.top_tracks(),
+                        api.liked_count(),
                     );
-                    anyhow::Ok((pl?, al.unwrap_or_default(), ar.unwrap_or_default(), liked.unwrap_or_default()))
+                    anyhow::Ok(Snapshot {
+                        me: me.ok(),
+                        playlists: pl?,
+                        albums: al.unwrap_or_default(),
+                        artists: ar.unwrap_or_default(),
+                        recent: recent.unwrap_or_default(),
+                        top_artists: top_artists.unwrap_or_default(),
+                        top_tracks: top_tracks.unwrap_or_default(),
+                        liked_count: liked_count.ok(),
+                    })
                 }
             })
             .await;
-            let home = rt::run({
-                let api = api.clone();
-                async move {
-                    let (recent, top_artists, top_tracks) =
-                        tokio::join!(api.recently_played(), api.top_artists(), api.top_tracks());
-                    anyhow::Ok((
-                        recent.unwrap_or_default(),
-                        top_artists.unwrap_or_default(),
-                        top_tracks.unwrap_or_default(),
-                    ))
-                }
-            })
-            .await;
-
             this.update(cx, |this, cx| {
-                match lib {
-                    Ok((playlists, albums, artists, liked)) => {
-                        this.liked_ids = liked.iter().filter_map(|t| t.id.clone()).collect();
-                        let mut tiles = vec![Tile::liked(Some(liked.len()))];
-                        tiles.extend(playlists.iter().map(Tile::playlist));
-                        tiles.extend(albums.iter().map(Tile::album));
-                        tiles.extend(artists.iter().map(Tile::artist));
-                        this.collections.insert(
-                            "liked".into(),
-                            Load::Ready(this.make_collection(
-                                Route::Liked,
-                                "Playlist",
-                                "Liked Songs".into(),
-                                None,
-                                this.me_name(),
-                                None,
-                                liked,
-                                true,
-                            )),
-                        );
-                        let home = match home {
-                            Ok((recent, top_artists, top_tracks)) => {
-                                build_home(&tiles, &albums, recent, top_artists, top_tracks)
-                            }
-                            Err(_) => build_home(&tiles, &albums, vec![], vec![], vec![]),
-                        };
-                        this.home = Load::Ready(home);
-                        this.library = Load::Ready(tiles);
+                match fetched {
+                    Ok(snap) => {
+                        this.apply_snapshot(&snap);
+                        std::thread::spawn(move || snap.save());
                     }
-                    Err(err) => {
+                    Err(err) if matches!(this.library, Load::Loading) => {
                         this.library = Load::Failed(format!("{err:#}"));
                         this.home = Load::Failed(format!("{err:#}"));
                     }
+                    Err(err) => log::warn!("library refresh failed, showing cached: {err:#}"),
                 }
                 cx.notify();
             })
             .ok();
+
+            // 3. Background: every liked track id, for the hearts on track rows.
+            let liked = rt::run({
+                let api = api.clone();
+                async move { api.liked_tracks().await }
+            })
+            .await;
+            if let Ok(liked) = liked {
+                this.update(cx, |this, cx| {
+                    this.liked_ids = liked.iter().filter_map(|t| t.id.clone()).collect();
+                    if !matches!(this.collections.get("liked"), Some(Load::Ready(_))) {
+                        let c = this.make_collection(
+                            Route::Liked,
+                            "Playlist",
+                            "Liked Songs".into(),
+                            None,
+                            this.me_name(),
+                            None,
+                            liked,
+                            true,
+                        );
+                        this.collections.insert("liked".into(), Load::Ready(c));
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }
         })
         .detach();
+    }
+
+    fn apply_snapshot(&mut self, snap: &Snapshot) {
+        if snap.me.is_some() {
+            self.me = snap.me.clone();
+        }
+        let mut tiles = vec![Tile::liked(snap.liked_count.map(|n| n as usize))];
+        tiles.extend(snap.playlists.iter().map(Tile::playlist));
+        tiles.extend(snap.albums.iter().map(Tile::album));
+        tiles.extend(snap.artists.iter().map(Tile::artist));
+        self.home = Load::Ready(build_home(
+            &tiles,
+            &snap.albums,
+            snap.recent.clone(),
+            snap.top_artists.clone(),
+            snap.top_tracks.clone(),
+        ));
+        self.library = Load::Ready(tiles);
     }
 
     pub fn me_name(&self) -> SharedString {
@@ -1435,5 +1452,36 @@ mod tests {
         assert!(p.jump_order(2));
         assert_eq!(cur(&p), "c");
         assert!(!p.jump_order(9));
+    }
+}
+
+/// What the first screen needs, cached on disk so the next launch renders
+/// immediately while fresh data loads.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Snapshot {
+    me: Option<User>,
+    playlists: Vec<Playlist>,
+    albums: Vec<Album>,
+    artists: Vec<Artist>,
+    recent: Vec<Track>,
+    top_artists: Vec<Artist>,
+    top_tracks: Vec<Track>,
+    liked_count: Option<u32>,
+}
+
+impl Snapshot {
+    fn path() -> std::path::PathBuf {
+        crate::auth::data_dir().join("snapshot.json")
+    }
+    fn load() -> Option<Self> {
+        serde_json::from_slice(&std::fs::read(Self::path()).ok()?).ok()
+    }
+    fn save(&self) {
+        if let Ok(bytes) = serde_json::to_vec(self) {
+            let tmp = Self::path().with_extension("json.tmp");
+            if std::fs::write(&tmp, bytes).is_ok() {
+                let _ = std::fs::rename(tmp, Self::path());
+            }
+        }
     }
 }

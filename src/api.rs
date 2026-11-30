@@ -70,7 +70,7 @@ impl Track {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Default)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize, Default)]
 pub struct Owner {
     #[serde(default)]
     pub id: String,
@@ -78,13 +78,13 @@ pub struct Owner {
     pub display_name: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Default)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize, Default)]
 pub struct Count {
     #[serde(default)]
     pub total: Option<u32>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
 pub struct Playlist {
     pub id: String,
     pub name: String,
@@ -111,7 +111,7 @@ impl Playlist {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
 pub struct Artist {
     pub id: String,
     pub name: String,
@@ -123,7 +123,7 @@ pub struct Artist {
     pub genres: Vec<String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
 pub struct Album {
     pub id: String,
     pub name: String,
@@ -143,7 +143,7 @@ pub struct Album {
     pub copyrights: Vec<Copyright>,
 }
 
-#[derive(Clone, Debug, Deserialize, Default)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize, Default)]
 pub struct Copyright {
     #[serde(default)]
     pub text: String,
@@ -165,7 +165,7 @@ impl Album {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
 pub struct User {
     pub id: String,
     #[serde(default)]
@@ -174,7 +174,7 @@ pub struct User {
     pub images: Vec<Image>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, serde::Serialize)]
 pub struct Paging<T> {
     pub items: Vec<T>,
     #[serde(default)]
@@ -191,7 +191,7 @@ pub struct SearchResults {
     pub playlists: Vec<Playlist>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 pub struct BrowseCategory {
     pub name: String,
     #[serde(default)]
@@ -276,18 +276,69 @@ impl Api {
     }
 
     /// Follow `next` links until exhausted or `cap` items collected.
+    /// Fetch every page of an offset-paged endpoint, up to `cap` items. The
+    /// first page gives the total; the rest are fetched concurrently.
     async fn get_all<T: DeserializeOwned>(&self, first: &str, cap: usize) -> Result<Vec<T>> {
-        let mut out = Vec::new();
-        let mut next = Some(first.to_string());
-        while let Some(url) = next {
-            let page: Paging<T> = self.get(&url).await?;
-            out.extend(page.items);
-            next = page.next;
-            if out.len() >= cap {
-                break;
+        use futures::StreamExt as _;
+        let first = if first.starts_with("http") { first.to_string() } else { format!("{BASE}{first}") };
+        let page: Paging<T> = self.get(&first).await?;
+        let page_len = page.items.len();
+        let mut out = page.items;
+        let Some(total) = page.total.map(|t| (t as usize).min(cap)) else {
+            // No total: fall back to following `next` links.
+            let mut next = page.next;
+            while let Some(url) = next {
+                if out.len() >= cap {
+                    break;
+                }
+                let p: Paging<T> = self.get(&url).await?;
+                out.extend(p.items);
+                next = p.next;
             }
+            return Ok(out);
+        };
+        if page.next.is_none() || page_len == 0 || total <= page_len {
+            return Ok(out);
         }
+        let base = url::Url::parse(&first)?;
+        let start_offset = base
+            .query_pairs()
+            .find(|(k, _)| k == "offset")
+            .and_then(|(_, v)| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        let urls: Vec<String> = (start_offset + page_len..start_offset + total)
+            .step_by(page_len)
+            .map(|offset| {
+                let mut u = base.clone();
+                let pairs: Vec<(String, String)> = base
+                    .query_pairs()
+                    .filter(|(k, _)| k != "offset" && k != "limit")
+                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                    .collect();
+                u.query_pairs_mut()
+                    .clear()
+                    .extend_pairs(pairs)
+                    .append_pair("limit", &page_len.to_string())
+                    .append_pair("offset", &offset.to_string());
+                u.to_string()
+            })
+            .collect();
+        let pages: Vec<Result<Paging<T>>> = futures::stream::iter(urls)
+            .map(|u| async move { self.get::<Paging<T>>(&u).await })
+            .buffered(6)
+            .collect()
+            .await;
+        for p in pages {
+            out.extend(p?.items);
+        }
+        out.truncate(cap);
         Ok(out)
+    }
+
+    /// Number of saved tracks, without fetching them.
+    pub async fn liked_count(&self) -> Result<u32> {
+        let p: Paging<Value> = self.get("me/tracks?limit=1").await?;
+        Ok(p.total.unwrap_or(0))
     }
 
     pub async fn me(&self) -> Result<User> {
