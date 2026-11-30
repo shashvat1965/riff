@@ -28,6 +28,19 @@ pub(super) struct RowCols {
     pub(super) added: bool,
 }
 
+impl RowCols {
+    /// Spotify drops "Date added" first, then "Album", as the panel narrows.
+    pub(super) fn for_width(show: bool, main_w: f32) -> Self {
+        RowCols { cover: show, album: show && main_w >= 560., added: show && main_w >= 780. }
+    }
+}
+
+/// Flexible table column weights (Spotify: Title 6fr, Album 4fr).
+fn grow(mut d: Div, w: f32) -> Div {
+    d.style().flex_grow = Some(w);
+    d
+}
+
 // Layout constants (logical px) shared by the pages and the sticky header math.
 const BAR_H: f32 = 64.;
 const HEADER_H: f32 = 340.;
@@ -524,7 +537,7 @@ impl Root {
                 c.list.clone(),
                 c.title.clone(),
                 c.image.clone(),
-                RowCols { cover: c.show_album_column, album: c.show_album_column, added: c.show_album_column },
+                RowCols::for_width(c.show_album_column, self.main_w),
             ),
             Some(Load::Failed(err)) => return centered_message("Couldn't load this page", Some(err.clone())),
             _ => return skeleton::collection_page(),
@@ -567,7 +580,7 @@ impl Root {
             return div().into_any_element();
         };
         let n = c.tracks.len();
-        let cols = RowCols { cover: c.show_album_column, album: c.show_album_column, added: c.show_album_column };
+        let cols = RowCols::for_width(c.show_album_column, self.main_w);
         if ix == 0 {
             return self.render_collection_header(key, cols, cx);
         }
@@ -632,15 +645,19 @@ impl Root {
         } else {
             header_color(self.image_color(image.as_deref(), cx))
         };
+        let cover_sz = if self.main_w < 640. { 160. } else { 232. };
         let cover = if liked {
-            super::liked_cover(px(232.), px(6.)).shadow_2xl().into_any_element()
+            super::liked_cover(px(cover_sz), px(6.)).shadow_2xl().into_any_element()
         } else {
             div()
                 .shadow_2xl()
-                .child(self.cover(image.as_deref(), px(232.), px(6.), false, cx))
+                .child(self.cover(image.as_deref(), px(cover_sz), px(6.), false, cx))
                 .into_any_element()
         };
-        let title_size = if title.len() > 40 { px(48.) } else if title.len() > 20 { px(64.) } else { px(88.) };
+        let avail = (self.main_w - 48. - cover_sz - 24. - 24.).max(120.);
+        let chars = title.chars().count().max(1) as f32;
+        // Heavy 900 weight averages ~0.56em per glyph; fit one line, floor at 32px.
+        let title_size = px((avail / (chars * 0.56)).clamp(32., 96.));
         let playing = self.playback.is_current_context(&route) && self.playback.playing;
         let play_route = route.clone();
 
@@ -675,6 +692,8 @@ impl Root {
             div()
                 .flex()
                 .items_center()
+                .min_w_0()
+                .truncate()
                 .text_sm()
                 .font_weight(FontWeight::MEDIUM)
                 .child(format!("{owner_line} • {songs}"))
@@ -850,11 +869,11 @@ impl Root {
                     ),
             )
             .child(
-                div()
-                    .flex_grow()
+                grow(div(), 6.)
                     .flex_basis(px(0.))
                     .flex_shrink()
                     .min_w_0()
+                    .overflow_hidden()
                     .flex()
                     .items_center()
                     .gap_3()
@@ -864,7 +883,9 @@ impl Root {
                     })
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
+                            .overflow_hidden()
                             .flex()
                             .flex_col()
                             .child(
@@ -899,9 +920,8 @@ impl Root {
             )
             .when(cols.album, |d| {
                 d.child(
-                    div()
+                    grow(div(), 4.)
                         .id((SharedString::from(format!("{id_prefix}-album")), ix))
-                        .flex_grow()
                         .flex_basis(px(0.))
                         .min_w_0()
                         .truncate()
@@ -1219,8 +1239,8 @@ pub(super) fn table_header(cols: RowCols) -> AnyElement {
         .text_sm()
         .text_color(theme::subdued())
         .child(div().w(px(24.)).flex_none().flex().justify_end().child("#"))
-        .child(div().flex_grow().flex_basis(px(0.)).flex_shrink().min_w_0().child("Title"))
-        .when(cols.album, |d| d.child(div().flex_grow().flex_basis(px(0.)).min_w_0().child("Album")))
+        .child(grow(div(), 6.).flex_basis(px(0.)).flex_shrink().min_w_0().child(if cols.cover { "Title" } else { "Title" }))
+        .when(cols.album, |d| d.child(grow(div(), 4.).flex_basis(px(0.)).min_w_0().child("Album")))
         .when(cols.added, |d| d.child(div().w(px(140.)).flex_none().child("Date added")))
         .child(
             div()

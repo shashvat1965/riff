@@ -296,7 +296,8 @@ impl Root {
         match filter {
             SearchFilter::All => self.render_search_all(&results, cx),
             SearchFilter::Songs => {
-                let cols = RowCols { cover: true, album: true, added: false };
+                let cols = RowCols::for_width(true, self.main_w);
+                let cols = RowCols { added: false, ..cols };
                 let mut table = div().flex().flex_col().pt_2().pb_10().child(table_header(cols));
                 for (i, t) in results.tracks.iter().enumerate() {
                     table = table.child(self.render_track_row(RowSource::Search, i, t, cols, cx));
@@ -357,7 +358,7 @@ impl Root {
                     .gap_6()
                     .child(
                         div()
-                            .w(px(420.))
+                            .w(px((self.main_w * 0.4 - 36.).clamp(240., 420.)))
                             .flex_none()
                             .flex()
                             .flex_col()
