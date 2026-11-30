@@ -557,12 +557,17 @@ impl Root {
         self.start_control(cx);
         // Progress ticker: repaint while playing.
         let ticker = cx.spawn(async move |this, cx| {
+            // Redraw only when the shown second changes: the progress bar moves
+            // ~3px a second, and every redraw rebuilds the whole window.
+            let mut shown_sec = u64::MAX;
             loop {
                 cx.background_executor().timer(Duration::from_millis(250)).await;
                 let alive = this
                     .update(cx, |this, cx| {
                         let login = crate::auth::pending_login().map(|p| (p.url, p.step));
-                        if this.playback.playing || login != this.login_prompt {
+                        let sec = if this.playback.playing { this.playback.position_ms() / 1000 } else { u64::MAX };
+                        if sec != shown_sec || login != this.login_prompt {
+                            shown_sec = sec;
                             this.login_prompt = login;
                             cx.notify();
                         }
@@ -1328,6 +1333,9 @@ impl Root {
 
     fn load_current(&mut self, play: bool, cx: &mut Context<Self>) {
         let Some(track) = self.playback.current().cloned() else { return };
+        if play {
+            crate::mark_each("track requested");
+        }
         self.playback.set_position(0, false);
         self.playback.playing = play;
         if let Some(engine) = self.engine() {
@@ -1506,9 +1514,11 @@ impl Root {
                 _ => false,
             }
         };
+        if matches!(ev, PlayerEvent::Playing { .. }) {
+            crate::mark_each("track playing");
+        }
         if crate::shot_play_uri().is_some() {
             match &ev {
-                PlayerEvent::Playing { .. } => crate::mark("track playing"),
                 PlayerEvent::PositionChanged { position_ms, .. } if *position_ms > 3000 => {
                     crate::mark("position advanced")
                 }

@@ -333,7 +333,9 @@ impl SoloistBackend {
     }
 
     fn start_track(&self, uri: &str, position_ms: u32) {
-        self.ensure_active();
+        // No `activate` first: playing a URI makes Soloist the active device
+        // by itself, and activating would resume the account's previous
+        // track for a moment before switching (audible).
         self.sol.play_uri(uri);
         if position_ms > 1000 {
             // Seeking before the track has loaded is ignored; give it a moment.
@@ -471,6 +473,11 @@ fn translate(v: &Value, st: &Mutex<SolState>, tx: &UnboundedSender<PlayerEvent>,
             let position_ms = s.now_position();
             // Freeze the clock at the pause point so the next sync starts there.
             s.synced = Some((position_ms, std::time::Instant::now(), if status == "playing" { 1.0 } else { 0.0 }));
+            if status == "playing" && s.requested.as_deref() == Some(cur.as_str()) {
+                crate::mark_each("requested track playing");
+            } else if status == "playing" {
+                crate::mark_each("OTHER track playing");
+            }
             match status.as_str() {
                 "playing" => emit(PlayerEvent::Playing { play_request_id: 0, track_id, position_ms }),
                 "paused" => emit(PlayerEvent::Paused { play_request_id: 0, track_id, position_ms }),

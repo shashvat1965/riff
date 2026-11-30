@@ -158,31 +158,86 @@ pub fn stop_all() {
     kill_stale();
 }
 
-/// Kill Soloist processes left over from a crashed Riff (only ours: matched by
-/// our binary path).
-fn kill_stale() {
+/// Soloist processes running our binary, with their parent pid.
+fn soloist_procs() -> Vec<(u32, u32)> {
     let bin = binary_path();
-    let running = || {
-        std::process::Command::new("pgrep")
-            .arg("-f")
-            .arg(bin.as_os_str())
-            .output()
-            .map(|o| !o.stdout.is_empty())
-            .unwrap_or(false)
+    let Ok(out) = std::process::Command::new("pgrep").arg("-f").arg(bin.as_os_str()).output() else {
+        return Vec::new();
     };
-    if !running() {
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.trim().parse::<u32>().ok())
+        .filter_map(|pid| {
+            let o = std::process::Command::new("ps").args(["-o", "ppid=", "-p", &pid.to_string()]).output().ok()?;
+            let ppid = String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().ok()?;
+            Some((pid, ppid))
+        })
+        .collect()
+}
+
+fn ps_field(pid: u32, field: &str) -> Option<String> {
+    let o = std::process::Command::new("ps").args(["-o", field, "-p", &pid.to_string()]).output().ok()?;
+    let v = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    (!v.is_empty()).then_some(v)
+}
+
+/// The live app that owns a Soloist process: walk up past Soloist's own helper
+/// processes to the first non-Soloist ancestor. None if the chain reaches
+/// launchd (pid 1), i.e. its Riff is gone.
+fn owner_of(ppid: u32) -> Option<u32> {
+    let bin = binary_path().to_string_lossy().to_string();
+    let mut cur = ppid;
+    for _ in 0..8 {
+        if cur <= 1 {
+            return None;
+        }
+        let comm = ps_field(cur, "comm=")?;
+        if comm != bin && !comm.ends_with("/soloist") {
+            return Some(cur);
+        }
+        cur = ps_field(cur, "ppid=")?.parse().ok()?;
+    }
+    None
+}
+
+/// Pids of Soloists another running app owns (we must not touch those).
+pub fn owned_by_other_riff() -> Vec<u32> {
+    let me = std::process::id();
+    soloist_procs()
+        .into_iter()
+        .filter(|&(_, ppid)| owner_of(ppid).is_some_and(|o| o != me))
+        .map(|(pid, _)| pid)
+        .collect()
+}
+
+/// Kill Soloist processes left over from a crashed Riff: ones whose parent
+/// Riff is gone. A Soloist owned by another running Riff is left alone;
+/// killing it silently broke that app's playback.
+fn kill_stale() {
+    let me = std::process::id();
+    let orphans: Vec<u32> = soloist_procs()
+        .into_iter()
+        .filter(|&(_, ppid)| owner_of(ppid).is_none_or(|o| o == me))
+        .map(|(pid, _)| pid)
+        .collect();
+    if orphans.is_empty() {
         return;
     }
-    log::warn!("soloist: stopping a leftover instance");
-    let _ = std::process::Command::new("pkill").arg("-f").arg(bin.as_os_str()).status();
+    log::warn!("soloist: stopping {} leftover instance(s)", orphans.len());
+    let alive = |pid: u32| std::process::Command::new("kill").args(["-0", &pid.to_string()]).status().map(|s| s.success()).unwrap_or(false);
+    for &pid in &orphans {
+        let _ = std::process::Command::new("kill").arg(pid.to_string()).status();
+    }
     // It holds a lock on the data dir until it has fully exited; a new
     // instance started before then refuses to run.
     for i in 0..40 {
-        if !running() {
+        if !orphans.iter().any(|&p| alive(p)) {
             return;
         }
         if i == 20 {
-            let _ = std::process::Command::new("pkill").arg("-9").arg("-f").arg(bin.as_os_str()).status();
+            for &pid in &orphans {
+                let _ = std::process::Command::new("kill").args(["-9", &pid.to_string()]).status();
+            }
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
@@ -199,6 +254,12 @@ impl Soloist {
         let key = read_api_key()?;
         let data = data_dir();
         std::fs::create_dir_all(&data).ok();
+        // Another running Riff (e.g. the user's app while a test runs) owns
+        // the data dir: don't steal or kill its player.
+        let others = owned_by_other_riff();
+        if !others.is_empty() {
+            bail!("Soloist is in use by another running Riff (pid {:?})", others);
+        }
         kill_stale();
         // Clear any stale port files from a previous crash.
         let _ = std::fs::remove_file(data.join("ws.port"));

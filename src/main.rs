@@ -73,6 +73,12 @@ impl Drop for RenderTimer {
 static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
 /// Log a startup milestone once, with ms since launch (`timing:` lines).
+/// Like `mark`, but logs every occurrence.
+pub fn mark_each(label: &str) {
+    let ms = START.get().map(|s| s.elapsed().as_millis()).unwrap_or(0);
+    log::info!("timing: {label} at {ms} ms");
+}
+
 pub fn mark(label: &str) {
     static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap();
