@@ -48,6 +48,7 @@ const HEADER_H: f32 = 340.;
 const ACTION_H: f32 = 104.;
 const BANNER_H: f32 = 380.;
 const CARD_W: f32 = 184.;
+const CARD_MIN_W: f32 = 176.;
 const CARD_GAP: f32 = 4.;
 const PAGE_PAD: f32 = 24.;
 /// How many cards a "Show all" grid renders at most.
@@ -81,8 +82,16 @@ fn greeting() -> &'static str {
 /// `main_w`. The row bleeds 12px past the page padding on each side so the
 /// first card's cover lines up with the heading.
 pub fn cards_that_fit(main_w: f32) -> usize {
+    card_grid(main_w).0
+}
+
+/// Auto-fill card grid like Spotify's: as many columns as fit at a 176px
+/// minimum, then stretched evenly to fill the row. Returns (columns, card width).
+pub fn card_grid(main_w: f32) -> (usize, f32) {
     let row_w = main_w - 2. * PAGE_PAD + 24.;
-    (((row_w + CARD_GAP) / (CARD_W + CARD_GAP)).floor() as i64).max(1) as usize
+    let n = (((row_w + CARD_GAP) / (CARD_MIN_W + CARD_GAP)).floor() as i64).max(1) as usize;
+    let w = (row_w - CARD_GAP * (n as f32 - 1.)) / n as f32;
+    (n, w)
 }
 
 /// Fade-in for the sticky bar: 0 until `start` px of scroll, 1 after 80px more.
@@ -279,12 +288,15 @@ impl Root {
             .unwrap_or(Hsla { h: 0.7, s: 0.3, l: 0.22, a: 1.0 });
 
         let mut shortcut_rows = Vec::new();
-        for (row_ix, chunk) in shortcuts.chunks(4).enumerate() {
+        let cols = (((self.main_w - 2. * PAGE_PAD + 8.) / 208.).floor() as usize).clamp(2, 4);
+        let shown = if cols == 3 { 6 } else { 8 };
+        let shortcuts: Vec<_> = shortcuts.into_iter().take(shown).collect();
+        for (row_ix, chunk) in shortcuts.chunks(cols).enumerate() {
             let mut row = div().flex().gap_2();
             for (i, tile) in chunk.iter().enumerate() {
-                row = row.child(self.render_shortcut(row_ix * 4 + i, tile.clone(), cx));
+                row = row.child(self.render_shortcut(row_ix * cols + i, tile.clone(), cx));
             }
-            for _ in chunk.len()..4 {
+            for _ in chunk.len()..cols {
                 row = row.child(div().flex_1());
             }
             shortcut_rows.push(row);
@@ -360,17 +372,31 @@ impl Root {
             .h(px(48.))
             .flex()
             .items_center()
+            .relative()
             .gap_3()
-            .pr_2()
+            .pr_3()
             .rounded(px(4.))
             .overflow_hidden()
             .bg(theme::tile())
             .hover(|s| s.bg(theme::tile_hover()))
             .cursor_pointer()
             .child(div().flex_none().overflow_hidden().child(cover))
-            .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::BOLD).child(tile.title.clone()))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
+                    .max_h(px(44.))
+                    .overflow_hidden()
+                    .line_height(px(20.))
+                    .font_weight(FontWeight::BOLD)
+                    .line_clamp(2)
+                    .child(tile.title.clone()),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .right(px(8.))
+                    .top(px(8.))
                     .opacity(if playing { 1. } else { 0. })
                     .group_hover("shortcut", |s| s.opacity(1.))
                     .child(
@@ -393,8 +419,9 @@ impl Root {
 
     fn card_row_el(&mut self, sec_ix: usize, tiles: &[Tile], cx: &mut Context<Self>) -> Div {
         let mut row = div().flex().gap_1().overflow_hidden().mx(px(-12.));
-        for (i, tile) in tiles.iter().take(cards_that_fit(self.main_w)).enumerate() {
-            row = row.child(self.render_card(sec_ix * 100 + i, tile.clone(), cx));
+        let (n, w) = card_grid(self.main_w);
+        for (i, tile) in tiles.iter().take(n).enumerate() {
+            row = row.child(self.render_card_w(sec_ix * 100 + i, tile.clone(), w, cx));
         }
         row
     }
@@ -413,7 +440,11 @@ impl Root {
     }
 
     pub fn render_card(&mut self, ix: usize, tile: Tile, cx: &mut Context<Self>) -> AnyElement {
-        let size = px(160.);
+        self.render_card_w(ix, tile, CARD_W, cx)
+    }
+
+    pub fn render_card_w(&mut self, ix: usize, tile: Tile, width: f32, cx: &mut Context<Self>) -> AnyElement {
+        let size = px(width - 24.);
         let artist = tile.kind == TileKind::Artist;
         let cover = self.tile_cover(&tile, size, px(6.), cx);
         let playing = self.playback.is_current_context(&tile.route) && self.playback.playing;
@@ -422,7 +453,7 @@ impl Root {
         div()
             .id(("card", ix))
             .group("card")
-            .w(px(CARD_W))
+            .w(px(width))
             .flex_none()
             .p_3()
             .rounded_md()
@@ -456,7 +487,7 @@ impl Root {
                     .flex_col()
                     .gap_1()
                     .when(artist, |d| d.text_center())
-                    .child(div().truncate().text_base().font_weight(FontWeight::BOLD).child(tile.title.clone()))
+                    .child(div().w(px(width - 24.)).truncate().text_base().font_weight(FontWeight::BOLD).child(tile.title.clone()))
                     .child(
                         div()
                             .text_sm()
@@ -1277,11 +1308,14 @@ mod tests {
 
     #[test]
     fn cards_fit_width() {
-        // 184 + 4 per extra card; the row is 24px wider than content width.
+        // 176 + 4 per extra card; the row is 24px wider than content width.
         assert_eq!(cards_that_fit(100.), 1);
-        // 8 cards need 8*184 + 7*4 = 1500 -> main_w = 1500 + 48 - 24
-        assert_eq!(cards_that_fit(1524.), 8);
-        assert_eq!(cards_that_fit(1523.), 7);
+        // 8 cards need 8*176 + 7*4 = 1436 -> main_w = 1436 + 48 - 24
+        assert_eq!(cards_that_fit(1460.), 8);
+        assert_eq!(cards_that_fit(1459.), 7);
+        let (n, w) = card_grid(748.);
+        assert_eq!(n, 4);
+        assert!(w >= 176.);
     }
 
     #[test]

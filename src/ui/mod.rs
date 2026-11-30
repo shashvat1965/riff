@@ -346,7 +346,8 @@ pub fn cover_img(image: Arc<Image>, size: Pixels, radius: Pixels, round: bool) -
     let i = img(image).size(size).flex_none().object_fit(ObjectFit::Cover);
     // gpui's overflow clip is rectangular, so the img carries the rounding itself.
     let i = if round { i.rounded_full() } else { i.rounded(radius) };
-    let boxed = div().size(size).flex_none().overflow_hidden();
+    // Dark backing so transparent art (e.g. text logos) still reads as a tile.
+    let boxed = div().size(size).flex_none().overflow_hidden().bg(gpui::rgb(0x282828));
     if round { boxed.rounded_full().child(i) } else { boxed.rounded(radius).child(i) }
 }
 
