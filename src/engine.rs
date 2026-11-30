@@ -23,6 +23,8 @@ pub struct Engine {
     session: Mutex<Session>,
     player: Arc<Player>,
     mixer: Arc<SoftMixer>,
+    /// RIFF_SHOT + RIFF_PLAY runs must stay silent: the volume is pinned to 0.
+    silent: bool,
 }
 
 pub type Events = UnboundedReceiver<PlayerEvent>;
@@ -32,32 +34,42 @@ impl Engine {
     pub async fn start(http: reqwest::Client) -> Result<(Arc<Engine>, Events)> {
         let cache = open_cache()?;
         let config = session_config();
-
-        let session = match connect_cached(&cache, &config).await {
-            Some(s) => s,
-            None => {
-                let token = auth::login(&http, STREAM_CLIENT_ID, STREAM_SCOPES).await?;
-                let session = Session::new(config, Some(cache));
-                session
-                    .connect(Credentials::with_access_token(token.access_token), true)
-                    .await
-                    .context("connect librespot session (Spotify Premium is required)")?;
-                session
-            }
-        };
+        let silent = crate::shot_play_uri().is_some();
 
         let mixer = Arc::new(SoftMixer::open(MixerConfig::default())?);
+        if silent {
+            mixer.set_volume(0);
+        }
         let backend = audio_backend::find(None).context("no audio backend")?;
         let player_config = PlayerConfig {
             bitrate: Bitrate::Bitrate320,
             position_update_interval: Some(Duration::from_millis(1000)),
             ..Default::default()
         };
-        let player = Player::new(player_config, session.clone(), mixer.get_soft_volume(), move || {
+        // The player needs a session object up front; the real one replaces it below.
+        let placeholder = Session::new(config.clone(), Some(cache.clone()));
+        let player = Player::new(player_config, placeholder, mixer.get_soft_volume(), move || {
             backend(None, AudioFormat::default())
         });
         let events = player.get_player_event_channel();
-        Ok((Arc::new(Engine { session: Mutex::new(session), player, mixer }), events))
+
+        let session = match connect_cached(&cache, &config, &player).await {
+            Some(s) => s,
+            None => {
+                let token = auth::login(&http, STREAM_CLIENT_ID, STREAM_SCOPES).await?;
+                let creds = Credentials::with_access_token(token.access_token);
+                connect_session(&cache, &config, creds, &player)
+                    .await
+                    .context("connect librespot session (Spotify Premium is required)")?
+            }
+        };
+        let engine = Engine {
+            session: Mutex::new(session),
+            player,
+            mixer,
+            silent,
+        };
+        Ok((Arc::new(engine), events))
     }
 
     /// True once librespot has torn the session down (network drop, server
@@ -71,10 +83,9 @@ impl Engine {
     /// browser. Must run on the tokio runtime.
     pub async fn reconnect(&self) -> Result<()> {
         let cache = open_cache()?;
-        let session = connect_cached(&cache, &session_config())
+        let session = connect_cached(&cache, &session_config(), &self.player)
             .await
             .ok_or_else(|| anyhow!("cached credentials missing or rejected"))?;
-        self.player.set_session(session.clone());
         *self.session.lock() = session;
         Ok(())
     }
@@ -106,6 +117,9 @@ impl Engine {
 
     /// 0.0 ..= 1.0
     pub fn set_volume(&self, v: f32) {
+        if self.silent {
+            return;
+        }
         self.mixer.set_volume((v.clamp(0.0, 1.0) * u16::MAX as f32) as u16);
     }
 }
@@ -127,14 +141,20 @@ fn session_config() -> SessionConfig {
     }
 }
 
-async fn connect_cached(cache: &Cache, config: &SessionConfig) -> Option<Session> {
+async fn connect_cached(cache: &Cache, config: &SessionConfig, player: &Arc<Player>) -> Option<Session> {
     let creds = cache.credentials()?;
-    let session = Session::new(config.clone(), Some(cache.clone()));
-    match session.connect(creds, true).await {
-        Ok(()) => Some(session),
+    match connect_session(cache, config, creds, player).await {
+        Ok(s) => Some(s),
         Err(err) => {
-            log::warn!("cached streaming credentials rejected: {err}");
+            log::warn!("cached streaming credentials rejected: {err:#}");
             None
         }
     }
+}
+
+async fn connect_session(cache: &Cache, config: &SessionConfig, creds: Credentials, player: &Arc<Player>) -> Result<Session> {
+    let session = Session::new(config.clone(), Some(cache.clone()));
+    session.connect(creds, true).await?;
+    player.set_session(session.clone());
+    Ok(session)
 }

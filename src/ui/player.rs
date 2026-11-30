@@ -82,7 +82,9 @@ impl Root {
             },
         };
 
-        let left = if !self.reconnecting {
+        let left = if let (Some(msg), false) = (&self.play_notice, self.reconnecting) {
+            div().flex().items_center().gap_3().min_w_0().child(left).child(status_text(msg)).into_any_element()
+        } else if !self.reconnecting {
             left
         } else if track.is_some() {
             div().flex().items_center().gap_3().min_w_0().child(left).child(status_text("Reconnecting…")).into_any_element()

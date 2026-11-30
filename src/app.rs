@@ -377,6 +377,10 @@ pub struct Root {
     saver: crate::persist::Saver,
     /// librespot session is being re-established; engine calls are skipped.
     pub reconnecting: bool,
+    /// Short "Can't play this right now" status after a track failed to load.
+    pub play_notice: Option<String>,
+    /// Consecutive load failures; auto-skip stops after a few so a dead account doesn't flip through the queue.
+    play_failures: u32,
     _tasks: Vec<Task<()>>,
 }
 
@@ -423,6 +427,8 @@ impl Root {
             media: None,
             saver: crate::persist::Saver::new(),
             reconnecting: false,
+            play_notice: None,
+            play_failures: 0,
             _tasks: Vec::new(),
         };
         this.wire_search(window, cx);
@@ -485,6 +491,7 @@ impl Root {
                     this.update(cx, |this, cx| {
                         engine.set_volume(this.playback.volume);
                         this.engine = EngineState::Ready(engine);
+                        crate::mark("engine ready");
                         this.on_engine_ready();
                         cx.notify();
                     })
@@ -1203,6 +1210,19 @@ impl Root {
                 _ => false,
             }
         };
+        if crate::shot_play_uri().is_some() {
+            match &ev {
+                PlayerEvent::Playing { .. } => crate::mark("track playing"),
+                PlayerEvent::PositionChanged { position_ms, .. } if *position_ms > 3000 => {
+                    crate::mark("position advanced")
+                }
+                PlayerEvent::Unavailable { track_id, .. } => {
+                    log::error!("track unavailable: {:?}", track_id.to_uri())
+                }
+                _ => {}
+            }
+        }
+        let unavailable = matches!(ev, PlayerEvent::Unavailable { .. });
         match ev {
             // A dead session makes every load fail; reconnect instead of skipping tracks.
             PlayerEvent::Unavailable { .. } if self.engine_session_dead() => {
@@ -1210,6 +1230,8 @@ impl Root {
                 return;
             }
             PlayerEvent::Playing { track_id, position_ms, .. } if is_current(&track_id) => {
+                self.play_notice = None;
+                self.play_failures = 0;
                 self.playback.set_position(position_ms as u64, true);
             }
             PlayerEvent::Paused { track_id, position_ms, .. } if is_current(&track_id) => {
@@ -1231,6 +1253,15 @@ impl Root {
             PlayerEvent::EndOfTrack { track_id, .. } | PlayerEvent::Unavailable { track_id, .. }
                 if is_current(&track_id) =>
             {
+                if unavailable {
+                    self.play_notice = Some("Can't play this right now".into());
+                    self.play_failures += 1;
+                    if self.play_failures >= 3 {
+                        self.playback.set_position(0, false);
+                        cx.notify();
+                        return;
+                    }
+                }
                 self.next(true, cx);
             }
             _ => return,
