@@ -20,6 +20,8 @@ use crate::images::Images;
 use crate::rt;
 use crate::ui::{LibraryUi, SearchUi};
 
+mod glue;
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Route {
     Home,
@@ -369,6 +371,10 @@ pub struct Root {
     pub seek_preview: Option<f32>,
     pub seek_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub volume_bounds: Rc<Cell<Bounds<Pixels>>>,
+    media: Option<crate::media::Media>,
+    saver: crate::persist::Saver,
+    /// librespot session is being re-established; engine calls are skipped.
+    pub reconnecting: bool,
     _tasks: Vec<Task<()>>,
 }
 
@@ -411,10 +417,14 @@ impl Root {
             seek_preview: None,
             seek_bounds: Rc::new(Cell::new(Bounds::default())),
             volume_bounds: Rc::new(Cell::new(Bounds::default())),
+            media: None,
+            saver: crate::persist::Saver::new(),
+            reconnecting: false,
             _tasks: Vec::new(),
         };
         this.wire_search(window, cx);
         this.wire_library(window, cx);
+        this.init_glue(cx);
         this.start(cx);
         this
     }
@@ -429,6 +439,7 @@ impl Root {
                         if this.playback.playing {
                             cx.notify();
                         }
+                        this.glue_tick(cx);
                     })
                     .is_ok();
                 if !alive {
@@ -466,6 +477,7 @@ impl Root {
                     this.update(cx, |this, cx| {
                         engine.set_volume(this.playback.volume);
                         this.engine = EngineState::Ready(engine);
+                        this.on_engine_ready();
                         cx.notify();
                     })
                     .ok();
@@ -874,7 +886,7 @@ impl Root {
 
     fn engine(&self) -> Option<&Arc<Engine>> {
         match &self.engine {
-            EngineState::Ready(e) => Some(e),
+            EngineState::Ready(e) if !self.reconnecting => Some(e),
             _ => None,
         }
     }
@@ -1115,6 +1127,11 @@ impl Root {
             }
         };
         match ev {
+            // A dead session makes every load fail; reconnect instead of skipping tracks.
+            PlayerEvent::Unavailable { .. } if self.engine_session_dead() => {
+                self.reconnect(cx);
+                return;
+            }
             PlayerEvent::Playing { track_id, position_ms, .. } if is_current(&track_id) => {
                 self.playback.set_position(position_ms as u64, true);
             }

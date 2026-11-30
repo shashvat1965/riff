@@ -3,6 +3,9 @@ mod app;
 mod auth;
 mod engine;
 mod images;
+mod media;
+mod menus;
+mod persist;
 mod rt;
 mod theme;
 mod ui;
@@ -52,6 +55,7 @@ fn main() {
 
     Application::new().with_assets(Assets).run(|cx: &mut App| {
         ui::text_input::bind_keys(cx);
+        menus::init(cx);
         let bounds = Bounds::centered(None, size(px(1400.), px(900.)), cx);
         cx.open_window(
             WindowOptions {

@@ -82,6 +82,14 @@ impl Root {
             },
         };
 
+        let left = if !self.reconnecting {
+            left
+        } else if track.is_some() {
+            div().flex().items_center().gap_3().min_w_0().child(left).child(status_text("Reconnecting…")).into_any_element()
+        } else {
+            status_text("Reconnecting…")
+        };
+
         // ---- center: transport + progress
         let repeat_icon = if self.playback.repeat == Repeat::Track { "repeat_one" } else { "repeat" };
         let seek_bounds = self.seek_bounds.clone();
