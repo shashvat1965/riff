@@ -7,12 +7,17 @@ mod pages;
 mod player;
 mod queue;
 mod skeleton;
+mod search;
+pub mod text_input;
+
+pub use library::LibraryUi;
+pub use search::SearchUi;
 
 use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, Context, Div, ElementId, FontWeight, Image, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels,
+    Focusable, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels,
     Render, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage, Svg, Window,
     div, img, linear_color_stop, linear_gradient, px, svg,
 };
@@ -215,7 +220,6 @@ impl Root {
                     .child(
                         div()
                             .id("search-box")
-                            .track_focus(&self.search_focus)
                             .w(px(474.))
                             .h(px(48.))
                             .rounded_full()
@@ -236,25 +240,11 @@ impl Root {
                             .child(
                                 div()
                                     .flex_1()
-                                    .flex()
-                                    .items_center()
-                                    .text_base()
+                                    .min_w_0()
                                     .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .when_else(
-                                        query.is_empty(),
-                                        |d| d.text_color(theme::dim()).child("What do you want to play?"),
-                                        |d| d.text_color(theme::text()).child(query.clone()),
-                                    )
-                                    .when(searching, |d| {
-                                        let caret = div().w(px(1.5)).h(px(20.)).bg(theme::text());
-                                        if query.is_empty() {
-                                            // caret before the placeholder
-                                            d.flex_row_reverse().justify_end().child(caret)
-                                        } else {
-                                            d.child(caret)
-                                        }
-                                    }),
+                                    .text_base()
+                                    .text_color(theme::text())
+                                    .child(self.search_ui.input.clone()),
                             )
                             .when(!query.is_empty(), |d| {
                                 d.child(
@@ -262,16 +252,19 @@ impl Root {
                                         .id("clear-search")
                                         .cursor_pointer()
                                         .child(icon("close", px(20.), theme::subdued()))
-                                        .on_click(cx.listener(|this, _, _, cx| {
+                                        .on_click(cx.listener(|this, _, window, cx| {
                                             cx.stop_propagation();
-                                            this.set_search_query(String::new(), cx)
+                                            this.run_search("", window, cx);
+                                            window.focus(&this.search_focus);
                                         })),
                                 )
                             })
+                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, _| {
+                                window.focus(&this.search_focus);
+                            }))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.navigate(Route::Search, window, cx)
-                            }))
-                            .on_key_down(cx.listener(Self::on_search_key)),
+                            })),
                     ),
             )
             .child(div().flex_1())
@@ -289,49 +282,25 @@ impl Root {
             )
     }
 
-    fn on_search_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let ks = &ev.keystroke;
-        cx.stop_propagation();
-        if ks.modifiers.platform {
-            if ks.key == "a" || ks.key == "backspace" {
-                self.set_search_query(String::new(), cx);
-            }
-            return;
-        }
-        match ks.key.as_str() {
-            "backspace" => {
-                let mut q = self.search_query.clone();
-                q.pop();
-                self.set_search_query(q, cx);
-            }
-            "escape" => {
-                window.focus(&self.root_focus);
-                cx.notify();
-            }
-            "enter" | "tab" | "up" | "down" | "left" | "right" => {}
-            _ => {
-                if let Some(ch) = &ks.key_char {
-                    if !ch.chars().any(|c| c.is_control()) {
-                        let mut q = self.search_query.clone();
-                        q.push_str(ch);
-                        if *self.route() != Route::Search {
-                            self.navigate(Route::Search, window, cx);
-                        }
-                        self.set_search_query(q, cx);
-                    }
-                }
-            }
-        }
-    }
-
     fn on_root_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
+        // While a text field has focus only the focus shortcuts apply; the
+        // rest would fire alongside the typed character.
+        let typing = self.search_focus.is_focused(window) || self.lib.input.focus_handle(cx).is_focused(window);
+        if typing && !matches!((ks.key.as_str(), ks.modifiers.platform), ("k", true) | ("l", true)) {
+            return;
+        }
         match (ks.key.as_str(), ks.modifiers.platform) {
             ("escape", _) => self.close_menu(cx),
             ("space", false) => self.toggle_play(cx),
             ("right", true) => self.next(false, cx),
             ("left", true) => self.previous(cx),
-            ("k", true) | ("l", true) => self.navigate(Route::Search, window, cx),
+            ("k", true) | ("l", true) => {
+                self.navigate(Route::Search, window, cx);
+                // Already on Search: navigate keeps focus, but select the text like Spotify does.
+                window.focus(&self.search_focus);
+                self.search_ui.input.update(cx, |i, cx| i.select_all_text(cx));
+            }
             ("[", true) => self.back(cx),
             ("]", true) => self.forward(cx),
             ("up", true) => {

@@ -18,6 +18,7 @@ use crate::api::{Album, Api, Artist, Playlist, SearchResults, Track, User, pick_
 use crate::engine::Engine;
 use crate::images::Images;
 use crate::rt;
+use crate::ui::{LibraryUi, SearchUi};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Route {
@@ -345,6 +346,8 @@ pub struct Root {
     pub web_error: Option<String>,
     pub library: Load<Vec<Tile>>,
     pub lib_filter: Option<TileKind>,
+    pub lib: LibraryUi,
+    pub search_ui: SearchUi,
     pub liked_ids: HashSet<String>,
     pub home: Load<HomeData>,
     pub collections: HashMap<String, Load<Collection>>,
@@ -387,6 +390,8 @@ impl Root {
             web_error: None,
             library: Load::Loading,
             lib_filter: None,
+            lib: LibraryUi::new(cx),
+            search_ui: SearchUi::new(cx),
             liked_ids: HashSet::new(),
             home: Load::Loading,
             collections: HashMap::new(),
@@ -408,6 +413,8 @@ impl Root {
             volume_bounds: Rc::new(Cell::new(Bounds::default())),
             _tasks: Vec::new(),
         };
+        this.wire_search(window, cx);
+        this.wire_library(window, cx);
         this.start(cx);
         this
     }
@@ -616,6 +623,7 @@ impl Root {
             self.history.push(route.clone());
             self.hist_idx = self.history.len() - 1;
         }
+        self.lib.touch(&route);
         if route == Route::Search {
             window.focus(&self.search_focus);
         } else if self.search_focus.is_focused(window) {

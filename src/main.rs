@@ -28,7 +28,7 @@ macro_rules! icons {
 }
 
 icons!(
-    "check_circle", "chevron_left", "chevron_right", "clock", "close", "devices", "dots",
+    "check", "check_circle", "chevron_left", "chevron_right", "clock", "close", "devices", "dots",
     "equalizer", "heart", "heart_filled", "home", "home_filled", "library", "list", "music",
     "next", "now_playing", "pause", "play", "plus", "prev", "queue", "repeat", "repeat_one",
     "search", "shuffle", "user", "verified", "volume", "volume_low", "volume_mute",
@@ -51,6 +51,7 @@ fn main() {
     rt::runtime();
 
     Application::new().with_assets(Assets).run(|cx: &mut App| {
+        ui::text_input::bind_keys(cx);
         let bounds = Bounds::centered(None, size(px(1400.), px(900.)), cx);
         cx.open_window(
             WindowOptions {
