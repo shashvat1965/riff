@@ -340,9 +340,14 @@ pub fn fraction(bounds: gpui::Bounds<Pixels>, x: Pixels) -> f32 {
     ((x - bounds.origin.x) / w).clamp(0., 1.)
 }
 
-pub fn cover_img(image: Arc<Image>, size: Pixels, radius: Pixels, round: bool) -> gpui::Img {
+pub fn cover_img(image: Arc<Image>, size: Pixels, radius: Pixels, round: bool) -> Div {
+    // Fixed clip box: a bare img lays out at its intrinsic aspect, so wide or portrait
+    // art (playlist photos, artist portraits) spilled out of its square.
     let i = img(image).size(size).flex_none().object_fit(ObjectFit::Cover);
-    if round { i.rounded_full() } else { i.rounded(radius) }
+    // gpui's overflow clip is rectangular, so the img carries the rounding itself.
+    let i = if round { i.rounded_full() } else { i.rounded(radius) };
+    let boxed = div().size(size).flex_none().overflow_hidden();
+    if round { boxed.rounded_full().child(i) } else { boxed.rounded(radius).child(i) }
 }
 
 pub fn rgb_hex(hex: u32) -> gpui::Rgba {
