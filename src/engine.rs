@@ -1,10 +1,16 @@
-//! Audio engine: a librespot session + player playing through rodio.
-//! Riff is its own playback device; the queue lives in the UI (`playback.rs`).
+//! Audio engine. Two backends behind one interface; the queue lives in the UI.
+//!
+//! - **Soloist** (preferred): Spotify's official headless Connect client,
+//!   driven over its local WebSocket API. Its events are translated into
+//!   librespot `PlayerEvent`s so the app's playback logic is backend-agnostic.
+//! - **librespot**: the original in-process player. Spotify refuses audio keys
+//!   to librespot on newer accounts, so it is only a fallback when Soloist is
+//!   not installed (or `RIFF_BACKEND=librespot`).
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use librespot_core::authentication::Credentials;
 use librespot_core::cache::Cache;
 use librespot_core::config::SessionConfig;
@@ -15,26 +21,137 @@ use librespot_playback::mixer::softmixer::SoftMixer;
 use librespot_playback::mixer::{Mixer, MixerConfig};
 use librespot_playback::player::{Player, PlayerEvent};
 use parking_lot::Mutex;
-use tokio::sync::mpsc::UnboundedReceiver;
+use serde_json::Value;
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use crate::auth::{self, STREAM_CLIENT_ID, STREAM_SCOPES};
+use crate::soloist::{self, Soloist};
+
+pub type Events = UnboundedReceiver<PlayerEvent>;
 
 pub struct Engine {
-    session: Mutex<Session>,
-    player: Arc<Player>,
-    mixer: Arc<SoftMixer>,
+    inner: Inner,
     /// RIFF_SHOT + RIFF_PLAY runs must stay silent: the volume is pinned to 0.
     silent: bool,
 }
 
-pub type Events = UnboundedReceiver<PlayerEvent>;
+enum Inner {
+    Librespot(LibrespotBackend),
+    Soloist(SoloistBackend),
+}
 
 impl Engine {
     /// Must run on the tokio runtime.
     pub async fn start(http: reqwest::Client) -> Result<(Arc<Engine>, Events)> {
+        let silent = crate::shot_play_uri().is_some();
+        let force_librespot = std::env::var("RIFF_BACKEND").ok().as_deref() == Some("librespot");
+        if soloist::is_installed() && !force_librespot {
+            match SoloistBackend::start(silent).await {
+                Ok((b, events)) => {
+                    log::info!("engine: using Soloist");
+                    return Ok((Arc::new(Engine { inner: Inner::Soloist(b), silent }), events));
+                }
+                Err(err) => log::error!("engine: Soloist failed, falling back to librespot: {err:#}"),
+            }
+        }
+        log::info!("engine: using librespot");
+        let (b, events) = LibrespotBackend::start(http, silent).await?;
+        Ok((Arc::new(Engine { inner: Inner::Librespot(b), silent }), events))
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        match &self.inner {
+            Inner::Librespot(_) => "librespot",
+            Inner::Soloist(_) => "soloist",
+        }
+    }
+
+    /// True once the backend's connection is gone and needs `reconnect`.
+    pub fn session_invalid(&self) -> bool {
+        match &self.inner {
+            Inner::Librespot(b) => b.session.lock().is_invalid(),
+            Inner::Soloist(_) => false,
+        }
+    }
+
+    /// Must run on the tokio runtime.
+    pub async fn reconnect(&self) -> Result<()> {
+        match &self.inner {
+            Inner::Librespot(b) => b.reconnect().await,
+            Inner::Soloist(_) => Ok(()),
+        }
+    }
+
+    pub fn load(&self, uri: &str, play: bool, position_ms: u32) {
+        match &self.inner {
+            Inner::Librespot(b) => match SpotifyUri::from_uri(uri) {
+                Ok(id) => b.player.load(id, play, position_ms),
+                Err(err) => log::warn!("bad uri {uri}: {err}"),
+            },
+            Inner::Soloist(b) => b.load(uri, play, position_ms),
+        }
+    }
+
+    pub fn preload(&self, uri: &str) {
+        if let Inner::Librespot(b) = &self.inner {
+            if let Ok(id) = SpotifyUri::from_uri(uri) {
+                b.player.preload(id);
+            }
+        }
+    }
+
+    pub fn play(&self) {
+        match &self.inner {
+            Inner::Librespot(b) => b.player.play(),
+            Inner::Soloist(b) => b.play(),
+        }
+    }
+
+    pub fn pause(&self) {
+        match &self.inner {
+            Inner::Librespot(b) => b.player.pause(),
+            Inner::Soloist(b) => b.sol.pause(),
+        }
+    }
+
+    pub fn seek(&self, ms: u32) {
+        match &self.inner {
+            Inner::Librespot(b) => b.player.seek(ms),
+            Inner::Soloist(b) => b.seek(ms),
+        }
+    }
+
+    /// 0.0 ..= 1.0
+    pub fn set_volume(&self, v: f32) {
+        if self.silent {
+            return;
+        }
+        let v = v.clamp(0.0, 1.0);
+        match &self.inner {
+            Inner::Librespot(b) => b.mixer.set_volume((v * u16::MAX as f32) as u16),
+            Inner::Soloist(b) => b.sol.set_volume((v * 100.0).round() as u8),
+        }
+    }
+
+    pub fn shutdown(&self) {
+        if let Inner::Soloist(b) = &self.inner {
+            b.sol.kill();
+        }
+    }
+}
+
+// ------------------------------------------------------------------ librespot
+
+struct LibrespotBackend {
+    session: Mutex<Session>,
+    player: Arc<Player>,
+    mixer: Arc<SoftMixer>,
+}
+
+impl LibrespotBackend {
+    async fn start(http: reqwest::Client, silent: bool) -> Result<(Self, Events)> {
         let cache = open_cache()?;
         let config = session_config();
-        let silent = crate::shot_play_uri().is_some();
 
         let mixer = Arc::new(SoftMixer::open(MixerConfig::default())?);
         if silent {
@@ -63,64 +180,16 @@ impl Engine {
                     .context("connect librespot session (Spotify Premium is required)")?
             }
         };
-        let engine = Engine {
-            session: Mutex::new(session),
-            player,
-            mixer,
-            silent,
-        };
-        Ok((Arc::new(engine), events))
+        Ok((LibrespotBackend { session: Mutex::new(session), player, mixer }, events))
     }
 
-    /// True once librespot has torn the session down (network drop, server
-    /// kick). The player is useless until `reconnect` succeeds.
-    pub fn session_invalid(&self) -> bool {
-        self.session.lock().is_invalid()
-    }
-
-    /// Open a fresh session from the cached credentials and hand it to the
-    /// running player, so the event channel and mixer survive. Never opens the
-    /// browser. Must run on the tokio runtime.
-    pub async fn reconnect(&self) -> Result<()> {
+    async fn reconnect(&self) -> Result<()> {
         let cache = open_cache()?;
         let session = connect_cached(&cache, &session_config(), &self.player)
             .await
             .ok_or_else(|| anyhow!("cached credentials missing or rejected"))?;
         *self.session.lock() = session;
         Ok(())
-    }
-
-    pub fn load(&self, uri: &str, play: bool, position_ms: u32) {
-        match SpotifyUri::from_uri(uri) {
-            Ok(id) => self.player.load(id, play, position_ms),
-            Err(err) => log::warn!("bad uri {uri}: {err}"),
-        }
-    }
-
-    pub fn preload(&self, uri: &str) {
-        if let Ok(id) = SpotifyUri::from_uri(uri) {
-            self.player.preload(id);
-        }
-    }
-
-    pub fn play(&self) {
-        self.player.play();
-    }
-
-    pub fn pause(&self) {
-        self.player.pause();
-    }
-
-    pub fn seek(&self, ms: u32) {
-        self.player.seek(ms);
-    }
-
-    /// 0.0 ..= 1.0
-    pub fn set_volume(&self, v: f32) {
-        if self.silent {
-            return;
-        }
-        self.mixer.set_volume((v.clamp(0.0, 1.0) * u16::MAX as f32) as u16);
     }
 }
 
@@ -157,4 +226,211 @@ async fn connect_session(cache: &Cache, config: &SessionConfig, creds: Credentia
     session.connect(creds, true).await?;
     player.set_session(session.clone());
     Ok(session)
+}
+
+// -------------------------------------------------------------------- Soloist
+
+/// What Riff asked for vs. what Soloist reports, shared with the event task.
+#[derive(Default)]
+struct SolState {
+    /// The track Riff last loaded.
+    requested: Option<String>,
+    /// A `load(.., play=false, ..)` waiting for the first `play()`: starting
+    /// playback just to pause it would leak a moment of audio.
+    pending: Option<(String, u32)>,
+    /// The track Soloist currently reports.
+    current: Option<String>,
+    status: String,
+    position_ms: u32,
+    active: bool,
+}
+
+struct SoloistBackend {
+    sol: Soloist,
+    state: Arc<Mutex<SolState>>,
+}
+
+impl SoloistBackend {
+    async fn start(silent: bool) -> Result<(Self, Events)> {
+        let (sol, mut raw) = Soloist::start().await?;
+        // Commands are rejected until the stored session is restored.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+        let mut early = Vec::new();
+        loop {
+            match tokio::time::timeout_at(deadline, raw.recv()).await {
+                Ok(Some(v)) => {
+                    let logged_in = v.get("type").and_then(|t| t.as_str()) == Some("auth_state")
+                        && v.get("logged_in").and_then(|b| b.as_bool()) == Some(true);
+                    early.push(v);
+                    if logged_in {
+                        break;
+                    }
+                }
+                Ok(None) => bail!("Soloist closed its connection during login"),
+                Err(_) => {
+                    sol.kill();
+                    bail!("Soloist did not log in within 25 s (not paired yet?)");
+                }
+            }
+        }
+        if silent {
+            sol.set_volume(0);
+        }
+
+        let state = Arc::new(Mutex::new(SolState::default()));
+        let (tx, rx) = mpsc::unbounded_channel::<PlayerEvent>();
+        let st = state.clone();
+        tokio::spawn(async move {
+            for v in early {
+                translate(&v, &st, &tx);
+            }
+            while let Some(v) = raw.recv().await {
+                translate(&v, &st, &tx);
+            }
+            log::warn!("soloist: event stream ended");
+        });
+        Ok((SoloistBackend { sol, state }, rx))
+    }
+
+    fn ensure_active(&self) {
+        if !self.state.lock().active {
+            self.sol.activate();
+        }
+    }
+
+    fn load(&self, uri: &str, play: bool, position_ms: u32) {
+        {
+            let mut st = self.state.lock();
+            st.requested = Some(uri.to_string());
+            if !play {
+                st.pending = Some((uri.to_string(), position_ms));
+                return;
+            }
+            st.pending = None;
+        }
+        self.start_track(uri, position_ms);
+    }
+
+    fn start_track(&self, uri: &str, position_ms: u32) {
+        self.ensure_active();
+        self.sol.play_uri(uri);
+        if position_ms > 1000 {
+            // Seeking before the track has loaded is ignored; give it a moment.
+            let tx = self.sol.sender();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(700)).await;
+                let _ = tx.send(serde_json::json!({ "type": "command", "command": "seek", "position_ms": position_ms }));
+            });
+        }
+    }
+
+    fn play(&self) {
+        let pending = self.state.lock().pending.take();
+        match pending {
+            Some((uri, pos)) => self.start_track(&uri, pos),
+            None => {
+                self.ensure_active();
+                self.sol.resume();
+            }
+        }
+    }
+
+    fn seek(&self, ms: u32) {
+        let mut st = self.state.lock();
+        if let Some((_, pos)) = st.pending.as_mut() {
+            *pos = ms;
+            return;
+        }
+        drop(st);
+        self.sol.seek(ms as u64);
+    }
+}
+
+impl Drop for SoloistBackend {
+    fn drop(&mut self) {
+        self.sol.kill();
+    }
+}
+
+fn uri_of(v: &Value) -> Option<String> {
+    v.get("item").and_then(|i| i.get("uri")).and_then(|u| u.as_str()).map(str::to_string)
+}
+
+/// Map one Soloist WebSocket event onto librespot-style player events.
+fn translate(v: &Value, st: &Mutex<SolState>, tx: &UnboundedSender<PlayerEvent>) {
+    let ty = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    let mut s = st.lock();
+    let id = |u: &str| SpotifyUri::from_uri(u).ok();
+    let emit = |ev: PlayerEvent| {
+        let _ = tx.send(ev);
+    };
+    match ty {
+        "device_changed" | "auth_state" => {
+            if let Some(a) = v.get("is_active").and_then(|b| b.as_bool()) {
+                s.active = a;
+            }
+        }
+        "playback_state" | "track_changed" => {
+            if let Some(u) = uri_of(v) {
+                let prev = s.current.replace(u.clone());
+                // Soloist moved off the track Riff asked for on its own (the
+                // track finished and its context continued): that's Riff's
+                // end-of-track, so Riff advances its own queue.
+                // (No status check: at the boundary Soloist reports `buffering`.
+                // Riff updates `requested` before loading anything itself, so a
+                // change it caused never matches here.)
+                if let (Some(prev), Some(req)) = (prev, s.requested.clone()) {
+                    if prev == req && u != req && s.pending.is_none() {
+                        if let Some(track_id) = id(&req) {
+                            emit(PlayerEvent::EndOfTrack { play_request_id: 0, track_id });
+                        }
+                    }
+                }
+            }
+            if ty == "playback_state" {
+                if let Some(status) = v.get("status").and_then(|x| x.as_str()) {
+                    s.status = status.to_string();
+                }
+                if let Some(p) = v.pointer("/position/position_ms").and_then(|x| x.as_u64()) {
+                    s.position_ms = p as u32;
+                }
+                if let Some(a) = v.get("is_active").and_then(|b| b.as_bool()) {
+                    s.active = a;
+                }
+            }
+        }
+        "playback_changed" => {
+            let status = v.get("status").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let was = std::mem::replace(&mut s.status, status.clone());
+            let Some(cur) = s.current.clone() else { return };
+            let Some(track_id) = id(&cur) else { return };
+            let position_ms = s.position_ms;
+            match status.as_str() {
+                "playing" => emit(PlayerEvent::Playing { play_request_id: 0, track_id, position_ms }),
+                "paused" => emit(PlayerEvent::Paused { play_request_id: 0, track_id, position_ms }),
+                // The single track Riff asked for ran out with nothing after it.
+                "idle" if was == "playing" && s.requested.as_deref() == Some(cur.as_str()) => {
+                    emit(PlayerEvent::EndOfTrack { play_request_id: 0, track_id })
+                }
+                _ => {}
+            }
+        }
+        "position_sync" => {
+            let Some(p) = v.pointer("/position/position_ms").and_then(|x| x.as_u64()) else { return };
+            s.position_ms = p as u32;
+            let speed = v.pointer("/position/speed").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            let Some(cur) = s.current.clone() else { return };
+            let Some(track_id) = id(&cur) else { return };
+            // Only report positions while actually advancing; buffering emits
+            // speed 0 at position 0, which would yank the progress bar back.
+            if speed > 0.0 {
+                emit(PlayerEvent::PositionCorrection { play_request_id: 0, track_id, position_ms: p as u32 });
+            }
+        }
+        "error" => {
+            let msg = v.get("message").and_then(|m| m.as_str()).unwrap_or("");
+            log::warn!("soloist: {msg}");
+        }
+        _ => {}
+    }
 }

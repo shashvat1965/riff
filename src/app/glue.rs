@@ -217,7 +217,11 @@ impl Root {
     /// librespot at its position, paused unless the user already pressed play.
     pub(super) fn on_engine_ready(&mut self) {
         if let (Some(uri), EngineState::Ready(e)) = (crate::shot_play_uri(), &self.engine) {
-            e.load(&uri, true, 0);
+            // RIFF_PLAY=route plays the shot's page through the normal queue
+            // instead (see run_shot); only a raw URI goes straight to the engine.
+            if uri != "route" {
+                e.load(&uri, true, 0);
+            }
             return;
         }
         let Some(track) = self.playback.current() else { return };

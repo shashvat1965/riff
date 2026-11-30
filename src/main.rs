@@ -152,6 +152,13 @@ fn main() {
         )
         .expect("open window");
         mark("window opened");
+        // Process exit doesn't run destructors: stop Soloist explicitly so it
+        // doesn't linger holding the Connect device.
+        cx.on_app_quit(|_| {
+            soloist::kill_running();
+            async {}
+        })
+        .detach();
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
                 cx.quit();

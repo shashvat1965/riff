@@ -684,6 +684,41 @@ impl Root {
                 })
                 .ok();
             }
+            // RIFF_PLAY=route: once the engine is up, press play on the page we
+            // navigated to, exactly like a user would (UI + queue + engine).
+            if crate::shot_play_uri().as_deref() == Some("route") {
+                for _ in 0..300 {
+                    let ready = this.update(cx, |this, _| matches!(this.engine, EngineState::Ready(_))).unwrap_or(true);
+                    if ready {
+                        break;
+                    }
+                    cx.background_executor().timer(Duration::from_millis(100)).await;
+                }
+                // Collections load async; retry until the queue actually has tracks.
+                for _ in 0..100 {
+                    let started = this
+                        .update(cx, |this, cx| {
+                            let route = this.route().clone();
+                            this.play_route(&route, cx);
+                            this.playback.is_current_context(&route)
+                        })
+                        .unwrap_or(true);
+                    if started {
+                        break;
+                    }
+                    cx.background_executor().timer(Duration::from_millis(200)).await;
+                }
+                // RIFF_TEST_END=1: jump to 5 s before the end to check auto-advance.
+                if std::env::var_os("RIFF_TEST_END").is_some() {
+                    cx.background_executor().timer(Duration::from_millis(2500)).await;
+                    this.update(cx, |this, cx| {
+                        if let Some(d) = this.playback.current().map(|t| t.duration_ms) {
+                            this.seek_ms(d.saturating_sub(5000), cx);
+                        }
+                    })
+                    .ok();
+                }
+            }
             // Idle probe: renders during the quiet second half of the wait.
             let half = Duration::from_millis(shot.delay_ms / 2);
             cx.background_executor().timer(half).await;

@@ -60,8 +60,27 @@ fn read_api_key() -> Result<String> {
 pub type RawEvent = Value;
 
 pub struct Soloist {
-    child: Child,
+    child: parking_lot::Mutex<Child>,
     cmd_tx: mpsc::UnboundedSender<Value>,
+}
+
+/// PID of the running Soloist child, so the app can kill it on quit (process
+/// exit doesn't run destructors, and an orphaned Soloist would keep holding
+/// the Connect device).
+pub static CHILD_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn kill_running() {
+    let pid = CHILD_PID.swap(0, std::sync::atomic::Ordering::SeqCst);
+    if pid != 0 {
+        let _ = std::process::Command::new("kill").arg(pid.to_string()).status();
+    }
+}
+
+/// Kill Soloist processes left over from a crashed Riff (only ours: matched by
+/// our binary path).
+fn kill_stale() {
+    let bin = binary_path();
+    let _ = std::process::Command::new("pkill").arg("-f").arg(bin.as_os_str()).status();
 }
 
 impl Soloist {
@@ -75,6 +94,7 @@ impl Soloist {
         let key = read_api_key()?;
         let data = data_dir();
         std::fs::create_dir_all(&data).ok();
+        kill_stale();
         // Clear any stale port files from a previous crash.
         let _ = std::fs::remove_file(data.join("ws.port"));
         let _ = std::fs::remove_file(data.join("ws.addr"));
@@ -96,6 +116,9 @@ impl Soloist {
             .spawn()
             .context("spawn soloist")?;
 
+        if let Some(pid) = child.id() {
+            CHILD_PID.store(pid, std::sync::atomic::Ordering::SeqCst);
+        }
         // Forward Soloist's own stdout/stderr into the log for diagnostics.
         pipe_logs(child.stdout.take(), "soloist/out");
         pipe_logs(child.stderr.take(), "soloist/err");
@@ -136,7 +159,7 @@ impl Soloist {
             log::warn!("soloist: websocket closed");
         });
 
-        Ok((Soloist { child, cmd_tx }, evt_rx))
+        Ok((Soloist { child: parking_lot::Mutex::new(child), cmd_tx }, evt_rx))
     }
 
     fn send(&self, command: &str, extra: Value) {
@@ -182,8 +205,18 @@ impl Soloist {
         self.send("get_state", json!({}));
     }
 
-    pub async fn shutdown(mut self) {
-        let _ = self.child.start_kill();
+    /// Raw command channel, for delayed commands from spawned tasks.
+    pub fn sender(&self) -> mpsc::UnboundedSender<Value> {
+        self.cmd_tx.clone()
+    }
+
+    pub fn kill(&self) {
+        let _ = self.child.lock().start_kill();
+        CHILD_PID.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub async fn shutdown(self) {
+        self.kill();
     }
 }
 
