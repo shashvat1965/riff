@@ -50,6 +50,28 @@ pub const WEB_SCOPES: &[&str] = &[
     "user-read-private",
 ];
 
+/// The authorize URL of a login in progress, shown by the UI's login screen.
+#[derive(Clone)]
+pub struct PendingLogin {
+    pub url: String,
+    pub step: &'static str,
+}
+
+static PENDING: std::sync::Mutex<Option<PendingLogin>> = std::sync::Mutex::new(None);
+
+pub fn pending_login() -> Option<PendingLogin> {
+    PENDING.lock().ok().and_then(|p| p.clone())
+}
+
+struct ClearPending;
+impl Drop for ClearPending {
+    fn drop(&mut self) {
+        if let Ok(mut p) = PENDING.lock() {
+            *p = None;
+        }
+    }
+}
+
 pub fn data_dir() -> PathBuf {
     let dir = dirs::data_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -196,6 +218,11 @@ pub async fn login(http: &reqwest::Client, client_id: &str, scopes: &[&str]) -> 
     )?;
 
     let listener = TcpListener::bind("127.0.0.1:8989").context("bind OAuth callback on 8989")?;
+    let step = if client_id == STREAM_CLIENT_ID { "playback" } else { "library" };
+    if let Ok(mut p) = PENDING.lock() {
+        *p = Some(PendingLogin { url: url.to_string(), step });
+    }
+    let _clear = ClearPending;
     open::that_in_background(url.as_str());
     log::info!("waiting for Spotify login in the browser");
 

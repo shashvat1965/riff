@@ -339,6 +339,8 @@ pub enum Drag {
 }
 
 pub struct Root {
+    /// (authorize URL, which login) while a browser login is pending.
+    pub login_prompt: Option<(String, &'static str)>,
     pub api: Api,
     pub engine: EngineState,
     pub images: Entity<Images>,
@@ -387,6 +389,7 @@ impl Root {
         window.focus(&root_focus);
 
         let mut this = Self {
+            login_prompt: None,
             api,
             engine: EngineState::Connecting,
             images,
@@ -436,7 +439,9 @@ impl Root {
                 cx.background_executor().timer(Duration::from_millis(250)).await;
                 let alive = this
                     .update(cx, |this, cx| {
-                        if this.playback.playing {
+                        let login = crate::auth::pending_login().map(|p| (p.url, p.step));
+                        if this.playback.playing || login != this.login_prompt {
+                            this.login_prompt = login;
                             cx.notify();
                         }
                         this.glue_tick(cx);

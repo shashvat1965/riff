@@ -362,6 +362,9 @@ impl<T: IntoElement> When for T {}
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some((url, step)) = self.login_prompt.clone() {
+            return self.render_login(url, step).into_any_element();
+        }
         let top = self.render_top_bar(window, cx).into_any_element();
         let library = self.render_library(cx).into_any_element();
         let main = self.render_main(window, cx);
@@ -416,5 +419,74 @@ impl Render for Root {
             )
             .child(bar)
             .children(menu)
+            .into_any_element()
+    }
+}
+
+impl Root {
+    /// Shown while a browser OAuth login is pending (first launch, or after
+    /// the saved login expires). Spotify needs two approvals: library, then
+    /// playback.
+    fn render_login(&mut self, url: String, step: &'static str) -> impl IntoElement {
+        let (n, what) = if step == "library" {
+            ("1", "your library, playlists and search")
+        } else {
+            ("2", "playback on this Mac")
+        };
+        let open_url = url.clone();
+        div()
+            .id("login")
+            .size_full()
+            .bg(theme::base())
+            .text_color(theme::text())
+            .font_family(theme::FONT)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(440.))
+                    .p_8()
+                    .rounded_lg()
+                    .bg(theme::surface())
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_4()
+                    .child(icon("music", px(48.), theme::green()))
+                    .child(div().text_2xl().font_weight(FontWeight::BOLD).child("Log in to Spotify"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme::subdued())
+                            .text_center()
+                            .child(format!("Step {n} of 2: allow Riff to use {what}. A Spotify page opened in your browser; approve it there and come back.")),
+                    )
+                    .child(
+                        div()
+                            .id("login-open")
+                            .mt_2()
+                            .px_8()
+                            .py_3()
+                            .rounded_full()
+                            .bg(theme::green())
+                            .hover(|s| s.bg(theme::green_hover()))
+                            .text_color(gpui::black())
+                            .font_weight(FontWeight::BOLD)
+                            .cursor_pointer()
+                            .child("Open login page again")
+                            .on_click(move |_, _, _| { open::that_in_background(open_url.as_str()); }),
+                    )
+                    .child(
+                        div()
+                            .id("login-copy")
+                            .text_xs()
+                            .text_color(theme::dim())
+                            .hover(|s| s.text_color(theme::text()))
+                            .cursor_pointer()
+                            .child("Copy link")
+                            .on_click(move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.clone()))),
+                    ),
+            )
     }
 }
