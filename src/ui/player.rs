@@ -163,6 +163,10 @@ impl Root {
                 })),
             )
             .child(
+                icon_button("bar-lyrics", "lyrics", px(16.), self.lyrics_view)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_lyrics(cx))),
+            )
+            .child(
                 icon_button("bar-queue", "queue", px(16.), self.right_panel && self.queue_view).on_click(cx.listener(|this, _, _, cx| {
                     this.right_panel = !(this.right_panel && this.queue_view && !this.friends_view);
                     this.friends_view = false;
@@ -189,6 +193,14 @@ impl Root {
                         this.set_volume(f, cx);
                     }),
                 )),
+            )
+            .child(
+                icon_button("bar-mini", "miniplayer", px(16.), false)
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_mini(window, cx))),
+            )
+            .child(
+                icon_button("bar-full", "fullscreen", px(16.), false)
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_fullscreen(window, cx))),
             );
 
         div()
@@ -339,7 +351,7 @@ fn status_text(s: &str) -> AnyElement {
 }
 
 /// Shuffle/repeat: green when active, with a dot underneath (Spotify style).
-fn toggle_with_dot(id: &'static str, name: &str, active: bool) -> gpui::Stateful<gpui::Div> {
+pub(super) fn toggle_with_dot(id: &'static str, name: &str, active: bool) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .relative()
@@ -353,7 +365,7 @@ fn toggle_with_dot(id: &'static str, name: &str, active: bool) -> gpui::Stateful
 }
 
 /// Thin track with a white fill that turns green on hover, plus a knob.
-fn slider(
+pub(super) fn slider(
     id: &'static str,
     frac: f32,
     dragging: bool,

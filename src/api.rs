@@ -912,14 +912,33 @@ impl Api {
     }
 
     pub async fn is_following_artist(&self, artist_id: &str) -> Result<bool> {
-        let v: Vec<bool> = self.get(&format!("me/following/contains?type=artist&ids={artist_id}")).await?;
+        let v = self.following_many(&[artist_id.to_string()]).await?;
         Ok(v.first().copied().unwrap_or(false))
+    }
+
+    /// Follow state for several artists in one request (up to 50).
+    /// Your own Development-mode client ID gets 403 here; the shared ID works.
+    pub async fn following_many(&self, ids: &[String]) -> Result<Vec<bool>> {
+        let url = format!("me/following/contains?type=artist&ids={}", ids.join(","));
+        match self.get::<Vec<bool>>(&url).await {
+            Err(e) if self.own_id && is_refused(&e) => match self.shared_api() {
+                Some(api) => api.get(&url).await,
+                None => Err(e),
+            },
+            r => r,
+        }
     }
 
     pub async fn set_following_artist(&self, artist_id: &str, follow: bool) -> Result<()> {
         let method = if follow { reqwest::Method::PUT } else { reqwest::Method::DELETE };
-        self.send(method, &format!("me/following?type=artist&ids={artist_id}")).await?;
-        Ok(())
+        let url = format!("me/following?type=artist&ids={artist_id}");
+        match self.send(method.clone(), &url).await {
+            Err(e) if self.own_id && is_refused(&e) => match self.shared_api() {
+                Some(api) => api.send(method, &url).await.map(|_| ()),
+                None => Err(e),
+            },
+            r => r.map(|_| ()),
+        }
     }
 
     pub async fn devices(&self) -> Result<Vec<Device>> {

@@ -101,8 +101,28 @@ impl Root {
                 self.reconnect(cx);
             }
         }
+        self.preload_next();
         self.sync_media();
         self.maybe_save();
+    }
+
+    /// In a track's last 12 s, hand the next one to the engine so it starts
+    /// without a gap (not for repeat-one, and not episodes, which resume
+    /// mid-way).
+    fn preload_next(&mut self) {
+        let EngineState::Ready(e) = &self.engine else { return };
+        if !e.wants_preload() || !self.playback.playing || self.playback.repeat == Repeat::Track {
+            return;
+        }
+        let Some(cur) = self.playback.current() else { return };
+        let left = cur.duration_ms.saturating_sub(self.playback.position_ms());
+        if cur.duration_ms == 0 || left > 12_000 || left < 1_500 {
+            return;
+        }
+        let Some(next) = self.playback.next_track() else { return };
+        if next.uri != cur.uri && next.episode.is_none() && cur.episode.is_none() {
+            e.preload(&next.uri.clone());
+        }
     }
 
     // -------------------------------------------------------------- media

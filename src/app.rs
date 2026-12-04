@@ -21,6 +21,7 @@ use crate::rt;
 use crate::ui::{LibraryUi, SearchUi};
 
 mod glue;
+pub use glue::route_key as route_key_pub;
 
 mod popups;
 
@@ -425,6 +426,23 @@ pub struct Root {
     pub episodes: HashMap<String, Load<Track>>,
     /// Episodes in Your Episodes (filled as pages that show them load).
     pub saved_episode_ids: HashSet<String>,
+    /// The Lyrics page fills the main panel.
+    pub lyrics_view: bool,
+    pub lyrics_scroll: gpui::ScrollHandle,
+    /// Full screen mode (and whether the window has reached native full screen yet).
+    pub fullscreen: bool,
+    pub fullscreen_seen: bool,
+    /// Miniplayer: the window size to go back to.
+    pub mini: Option<gpui::Size<Pixels>>,
+    /// Set during a render when something is mid-animation: the frame then
+    /// requests the next one.
+    pub animating: bool,
+    /// Right panel open/close: (target open, eased value when it changed, when).
+    pub panel_anim: (bool, f32, Instant),
+    /// Main view fade-in: (what is showing, since when).
+    pub page_anim: (String, Instant),
+    /// This frame's right panel openness (0..1), for layout math.
+    pub panel_v: f32,
     /// (authorize URL, which login) while a browser login is pending.
     pub login_prompt: Option<(String, &'static str)>,
     pub api: Api,
@@ -501,6 +519,15 @@ impl Root {
             podcast_rows: None,
             episodes: HashMap::new(),
             saved_episode_ids: HashSet::new(),
+            lyrics_view: false,
+            lyrics_scroll: gpui::ScrollHandle::new(),
+            fullscreen: false,
+            fullscreen_seen: false,
+            mini: None,
+            animating: false,
+            panel_anim: (false, 0., Instant::now() - Duration::from_secs(5)),
+            page_anim: (String::new(), Instant::now() - Duration::from_secs(5)),
+            panel_v: 0.,
             login_prompt: None,
             api,
             engine: EngineState::Connecting,
@@ -717,6 +744,7 @@ impl Root {
                 Ok((engine, mut events)) => {
                     this.update(cx, |this, cx| {
                         engine.set_volume(this.playback.volume);
+                        engine.set_shuffle(this.playback.shuffle);
                         this.engine = EngineState::Ready(engine);
                         crate::mark("engine ready");
                         this.on_engine_ready();
@@ -1088,6 +1116,7 @@ impl Root {
     }
 
     pub fn navigate(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
+        self.lyrics_view = false;
         crate::mark(&format!("navigate {route:?}"));
         if *self.route() != route {
             self.history.truncate(self.hist_idx + 1);
@@ -1745,8 +1774,20 @@ impl Root {
     }
 
     pub fn toggle_shuffle(&mut self, cx: &mut Context<Self>) {
+        let on = !self.playback.shuffle;
+        self.set_shuffle(on, cx);
+        if let Some(e) = self.engine() {
+            e.set_shuffle(on);
+        }
+    }
+
+    /// Set shuffle, reordering what's left of the queue around the current track.
+    fn set_shuffle(&mut self, on: bool, cx: &mut Context<Self>) {
         let pb = &mut self.playback;
-        pb.shuffle = !pb.shuffle;
+        if pb.shuffle == on {
+            return;
+        }
+        pb.shuffle = on;
         if let Some(p) = pb.pos {
             let current = pb.order[p];
             if pb.shuffle {
@@ -1852,6 +1893,19 @@ impl Root {
                 let playing = self.playback.playing;
                 self.playback.set_position(position_ms as u64, playing);
             }
+            // Changed from another Spotify app while Riff plays.
+            PlayerEvent::ShuffleChanged { shuffle } => {
+                self.set_shuffle(shuffle, cx);
+            }
+            PlayerEvent::RepeatChanged { context, track } => {
+                self.playback.repeat = if track {
+                    Repeat::Track
+                } else if context {
+                    Repeat::Context
+                } else {
+                    Repeat::Off
+                };
+            }
             PlayerEvent::TimeToPreloadNextTrack { .. } => {
                 if let (Some(next), Some(engine)) = (self.playback.next_track(), self.engine()) {
                     engine.preload(&next.uri);
@@ -1882,6 +1936,39 @@ impl Root {
             _ => return,
         }
         cx.notify();
+    }
+
+    /// Fetch follow state for the artists not known yet, in one request.
+    pub fn ensure_following(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+        let mut ids: Vec<String> = ids.into_iter().filter(|id| !self.following.contains_key(id)).collect();
+        ids.sort();
+        ids.dedup();
+        ids.truncate(50);
+        if ids.is_empty() {
+            return;
+        }
+        for id in &ids {
+            self.following.insert(id.clone(), None);
+        }
+        let api = self.api.clone();
+        cx.spawn(async move |this, cx| {
+            let ids2 = ids.clone();
+            let res = rt::run(async move { api.following_many(&ids2).await }).await;
+            this.update(cx, |this, cx| {
+                match res {
+                    Ok(v) => {
+                        for (id, f) in ids.iter().zip(v) {
+                            this.following.insert(id.clone(), Some(f));
+                        }
+                    }
+                    // Left as unknown (no button) rather than retried every frame.
+                    Err(e) => log::warn!("follow state: {e:#}"),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Follow state for an artist; fetched on first use.
@@ -1959,6 +2046,18 @@ impl Root {
     pub fn image(&mut self, url: Option<&str>, size_pt: f32, cx: &mut Context<Self>) -> Option<Arc<gpui::RenderImage>> {
         let url = url?;
         self.images.update(cx, |images, cx| images.get(url, size_pt, cx))
+    }
+
+    /// The image and its fade-in opacity (0..1 over the first 220 ms after it
+    /// loads). While any image is fading, the frame asks for another frame.
+    pub fn image_faded(&mut self, url: Option<&str>, size_pt: f32, cx: &mut Context<Self>) -> Option<(Arc<gpui::RenderImage>, f32)> {
+        let url = url?;
+        let (img, age) = self.images.update(cx, |images, cx| images.get_faded(url, size_pt, cx))?;
+        let t = (age.as_secs_f32() / 0.22).min(1.);
+        if t < 1. {
+            self.animating = true;
+        }
+        Some((img, 1. - (1. - t) * (1. - t)))
     }
 
     pub fn image_color(&self, url: Option<&str>, cx: &App) -> Option<gpui::Hsla> {

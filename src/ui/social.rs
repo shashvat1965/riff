@@ -27,6 +27,10 @@ pub struct NpInfo {
     pub artist_id: Option<String>,
 }
 
+fn artist_id_of(uri: &str) -> Option<String> {
+    uri.strip_prefix("spotify:artist:").map(str::to_string)
+}
+
 fn route_for(uri: &str) -> Option<Route> {
     let mut it = uri.split(':');
     let (_, kind, id) = (it.next()?, it.next()?, it.next()?);
@@ -80,7 +84,7 @@ impl Root {
     }
 
     /// Credits and the main artist's bio for the playing track, once per track.
-    fn ensure_np_info(&mut self, track: &Track, cx: &mut Context<Self>) -> Option<NpInfo> {
+    pub(super) fn ensure_np_info(&mut self, track: &Track, cx: &mut Context<Self>) -> Option<NpInfo> {
         let id = track.id.clone()?;
         if let Some(v) = self.np_info.get(&id) {
             return v.clone();
@@ -153,6 +157,10 @@ impl Root {
     /// "About the artist" and "Credits" cards under the Now playing cover.
     pub fn render_np_extras(&mut self, track: &Track, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some(info) = self.ensure_np_info(track, cx) else { return Vec::new() };
+        // Follow buttons: one request for the artist and everyone credited.
+        let mut ids: Vec<String> = info.artist_id.iter().cloned().collect();
+        ids.extend(info.credits.iter().take(6).filter_map(|c| c.artist_uri.as_deref().and_then(artist_id_of)));
+        self.ensure_following(ids, cx);
         let mut out = Vec::new();
         if !info.lyrics.is_empty() {
             out.push(self.render_lyrics_preview(&info.lyrics, cx));
@@ -195,7 +203,15 @@ impl Root {
                             .flex()
                             .flex_col()
                             .gap_2()
-                            .child(div().font_weight(FontWeight::BOLD).text_base().child(info.artist_name.clone()))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(div().min_w_0().truncate().font_weight(FontWeight::BOLD).text_base().child(info.artist_name.clone()))
+                                    .when_some(info.artist_id.clone(), |d, id| d.child(self.follow_pill("np-about-follow", 0, id, cx))),
+                            )
                             .when(!bio.is_empty(), |d| d.child(div().text_sm().text_color(theme::subdued()).child(bio))),
                     )
                     .when_some(artist_route, |d, route| {
@@ -215,23 +231,58 @@ impl Root {
                 .child(div().font_weight(FontWeight::BOLD).text_base().child("Credits"));
             for (ix, c) in info.credits.iter().take(6).enumerate() {
                 let route = c.artist_uri.as_deref().and_then(route_for);
+                let follow = c.artist_uri.as_deref().and_then(artist_id_of).map(|id| self.follow_pill("np-credit-follow", ix, id, cx));
                 card = card.child(
                     div()
-                        .id(("np-credit", ix))
                         .flex()
-                        .flex_col()
-                        .child(div().text_sm().child(c.name.clone()))
-                        .child(div().text_xs().text_color(theme::subdued()).child(c.roles.join(" • ")))
-                        .when_some(route, |d, route| {
-                            d.cursor_pointer().hover(|s| s.underline()).on_click(cx.listener(
-                                move |this, _, window, cx| this.navigate(route.clone(), window, cx),
-                            ))
-                        }),
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id(("np-credit", ix))
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(div().truncate().text_sm().child(c.name.clone()))
+                                .child(div().truncate().text_xs().text_color(theme::subdued()).child(c.roles.join(" • ")))
+                                .when_some(route, |d, route| {
+                                    d.cursor_pointer().hover(|s| s.underline()).on_click(cx.listener(
+                                        move |this, _, window, cx| this.navigate(route.clone(), window, cx),
+                                    ))
+                                }),
+                        )
+                        .children(follow),
                 );
             }
             out.push(card.into_any_element());
         }
         out
+    }
+
+    /// Spotify's small outlined Follow / Following button for an artist.
+    fn follow_pill(&mut self, id: &'static str, ix: usize, artist_id: String, cx: &mut Context<Self>) -> AnyElement {
+        let Some(following) = self.following.get(&artist_id).copied().flatten() else {
+            return div().into_any_element();
+        };
+        div()
+            .id((id, ix))
+            .flex_none()
+            .px_3()
+            .py(px(4.))
+            .rounded_full()
+            .border_1()
+            .border_color(gpui::rgba(0xffffff80))
+            .text_xs()
+            .font_weight(FontWeight::BOLD)
+            .cursor_pointer()
+            .hover(|s| s.border_color(gpui::white()))
+            .child(if following { "Following" } else { "Follow" })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.toggle_follow(artist_id.clone(), cx)
+            }))
+            .into_any_element()
     }
 
     /// A few lines around the playing position, like Spotify's "Lyrics preview".
@@ -332,14 +383,45 @@ impl Root {
         let ctx = f.track.context.clone();
         let ctx_route = ctx.as_ref().and_then(|c| route_for(&c.uri));
         let artist_route = route_for(&f.track.artist.uri);
+        let play_track = track.clone();
         div()
             .id(("friend", ix))
+            .group("friend-row")
             .flex()
             .gap_3()
             .p_2()
             .rounded_md()
             .hover(|s| s.bg(theme::row_hover()))
-            .child(avatar)
+            // Spotify: hover the avatar to play what they're listening to.
+            .child(
+                div()
+                    .id(("friend-avatar", ix))
+                    .relative()
+                    .flex_none()
+                    .size(px(40.))
+                    .child(avatar)
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size(px(40.))
+                            .rounded_full()
+                            .bg(gpui::rgba(0x00000099))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .opacity(0.)
+                            .group_hover("friend-row", |s| s.opacity(1.))
+                            .cursor_pointer()
+                            .child(super::icon("play", px(16.), gpui::white())),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(t) = play_track.clone() {
+                            this.play_tracks(vec![t], 0, None, cx)
+                        }
+                    })),
+            )
             .child(
                 div()
                     .flex_1()

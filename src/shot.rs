@@ -213,3 +213,38 @@ pub fn trim_drawables(window: &Window) -> Result<()> {
     }
     Ok(())
 }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NSSize {
+    width: f64,
+    height: f64,
+}
+
+unsafe impl objc::Encode for NSSize {
+    fn encode() -> objc::Encoding {
+        unsafe { objc::Encoding::from_str("{CGSize=dd}") }
+    }
+}
+
+/// Miniplayer mode: float above other windows and allow a small window
+/// (the normal window keeps its 960x600 minimum).
+pub fn set_mini_window(window: &Window, mini: bool) -> Result<()> {
+    let handle = HasWindowHandle::window_handle(window).map_err(|e| anyhow!("{e:?}"))?;
+    let RawWindowHandle::AppKit(h) = handle.as_raw() else {
+        return Err(anyhow!("not an AppKit window"));
+    };
+    let view = h.ns_view.as_ptr() as *mut Object;
+    unsafe {
+        let win: *mut Object = msg_send![view, window];
+        if win.is_null() {
+            return Err(anyhow!("view has no window"));
+        }
+        let min = if mini { NSSize { width: 280., height: 360. } } else { NSSize { width: 960., height: 600. } };
+        let _: () = msg_send![win, setContentMinSize: min];
+        // NSFloatingWindowLevel = 3, NSNormalWindowLevel = 0.
+        let level: isize = if mini { 3 } else { 0 };
+        let _: () = msg_send![win, setLevel: level];
+    }
+    Ok(())
+}

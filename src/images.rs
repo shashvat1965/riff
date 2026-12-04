@@ -11,8 +11,9 @@ use crate::rt;
 
 enum Entry {
     Loading,
-    /// Image, plus the render generation and time it was last drawn.
-    Ready(Arc<RenderImage>, u64, std::time::Instant),
+    /// Image, the render generation and time it was last drawn, and when it
+    /// finished loading (to fade it in).
+    Ready(Arc<RenderImage>, u64, std::time::Instant, std::time::Instant),
     Failed,
 }
 
@@ -38,16 +39,29 @@ impl Images {
     /// 40 pt track row never holds a 640 px cover in memory. Only the decoded
     /// pixels are kept; the compressed bytes live on disk.
     pub fn get(&mut self, url: &str, size_pt: f32, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+        self.get_faded(url, size_pt, cx).map(|(img, _)| img)
+    }
+
+    /// The image and how long ago it finished loading. While a bigger copy
+    /// loads, a smaller one already in memory stands in (as if long loaded),
+    /// so a cover never blanks back to its placeholder.
+    pub fn get_faded(
+        &mut self,
+        url: &str,
+        size_pt: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<(Arc<RenderImage>, std::time::Duration)> {
         let cap = size_bucket(size_pt);
         let key = format!("{cap}:{url}");
         let generation = self.generation;
         match self.entries.get_mut(&key) {
-            Some(Entry::Ready(img, used, at)) => {
+            Some(Entry::Ready(img, used, at, loaded)) => {
                 *used = generation;
                 *at = std::time::Instant::now();
-                return Some(img.clone());
+                return Some((img.clone(), loaded.elapsed()));
             }
-            Some(_) => return None,
+            Some(Entry::Loading) => return self.stand_in(url),
+            Some(Entry::Failed) => return None,
             None => {}
         }
         self.entries.insert(key.clone(), Entry::Loading);
@@ -72,14 +86,15 @@ impl Images {
             let _slot = decode_slots().acquire().await?;
             tokio::task::spawn_blocking(move || decode(&bytes, cap)).await?
         });
-        let url = url.to_string();
+        let url_key = url.to_string();
         cx.spawn(async move |this, cx| {
             let result = fetch.await;
             this.update(cx, |this, cx| {
                 let entry = match result {
                     Ok((image, color)) => {
-                        this.colors.insert(url, color);
-                        Entry::Ready(Arc::new(image), this.generation, std::time::Instant::now())
+                        this.colors.insert(url_key, color);
+                        let now = std::time::Instant::now();
+                        Entry::Ready(Arc::new(image), this.generation, now, now)
                     }
                     Err(err) => {
                         log::debug!("image {key}: {err:#}");
@@ -98,7 +113,17 @@ impl Images {
             .ok();
         })
         .detach();
-        None
+        self.stand_in(url)
+    }
+
+    /// Any already-decoded size of `url`.
+    fn stand_in(&self, url: &str) -> Option<(Arc<RenderImage>, std::time::Duration)> {
+        self.entries.iter().find_map(|(k, e)| match e {
+            Entry::Ready(img, ..) if k.split_once(':').is_some_and(|(_, u)| u == url) => {
+                Some((img.clone(), std::time::Duration::from_secs(60)))
+            }
+            _ => None,
+        })
     }
 
     /// Call once per window render. Every few hundred renders, forget images
@@ -113,7 +138,7 @@ impl Images {
         let generation = self.generation;
         let mut out = Vec::new();
         self.entries.retain(|_, e| match e {
-            Entry::Ready(img, used, at)
+            Entry::Ready(img, used, at, _)
                 if generation - *used > 300 && at.elapsed() > std::time::Duration::from_secs(60) =>
             {
                 out.push(img.clone());

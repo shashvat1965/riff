@@ -359,6 +359,9 @@ impl Soloist {
         self.send("seek", json!({ "position_ms": position_ms }));
     }
     /// 0..=100
+    pub fn send_pub(&self, command: &str, args: Value) {
+        self.send(command, args);
+    }
     pub fn set_volume(&self, volume: u8) {
         self.send("set_volume", json!({ "volume": volume.min(100) }));
     }

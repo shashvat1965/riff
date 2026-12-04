@@ -206,12 +206,15 @@ impl Root {
     /// now-playing panel plus the 8px gutters.
     fn estimate_main_w(&self, window: &Window) -> f32 {
         let vw = f32::from(window.viewport_size().width);
-        let side = 16. + 300. + 8. + if self.right_panel { 320. + 8. } else { 0. };
+        let side = 16. + 300. + 8. + (320. + 8.) * self.panel_v;
         (vw - side).max(400.)
     }
 
     pub fn render_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.main_w = self.estimate_main_w(window);
+        if self.lyrics_view {
+            return self.render_lyrics_page(window, cx);
+        }
         match self.route().clone() {
             Route::Home => self.render_home(cx),
             Route::Search => self.render_search(window, cx),

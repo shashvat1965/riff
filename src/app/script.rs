@@ -145,6 +145,42 @@ pub async fn run(this: WeakEntity<Root>, cx: &mut AsyncWindowContext, script: Pa
                 });
                 cx.background_executor().timer(Duration::from_millis(100)).await;
             }
+            // Show a track as current (paused) without touching the engine:
+            // fake <track id> <artist id> <position ms> <name...>
+            "fake" if a.len() >= 4 => {
+                let (tid, aid, ms) = (a[0].to_string(), a[1].to_string(), a[2].parse::<u64>().unwrap_or(0));
+                let name = a[3..].join(" ");
+                let _ = this.update(cx, |root, cx| {
+                    let t: Option<crate::api::Track> = serde_json::from_value(serde_json::json!({
+                        "id": tid, "uri": format!("spotify:track:{tid}"), "name": name, "duration_ms": 240000,
+                        "artists": [{"id": aid, "name": ""}],
+                    }))
+                    .ok();
+                    if let Some(t) = t {
+                        root.playback.queue = vec![t];
+                        root.playback.order = vec![0];
+                        root.playback.pos = Some(0);
+                        root.playback.set_position(ms, false);
+                        root.playback.playing = false;
+                    }
+                    cx.notify();
+                });
+            }
+            // Open a view the way its player-bar button does: lyrics | mini | full
+            "view" if !a.is_empty() => {
+                let v = a[0].to_string();
+                let _ = this.update_in(cx, |root, window, cx| match v.as_str() {
+                    "lyrics" => root.toggle_lyrics(cx),
+                    "mini" => root.toggle_mini(window, cx),
+                    // Not native full screen: the window is parked off-screen.
+                    "full" => {
+                        root.fullscreen = !root.fullscreen;
+                        cx.notify();
+                    }
+                    _ => log::warn!("script: bad view {v}"),
+                });
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+            }
             "wait" => {
                 let ms = a.first().and_then(|v| v.parse().ok()).unwrap_or(500);
                 cx.background_executor().timer(Duration::from_millis(ms)).await;

@@ -93,12 +93,30 @@ impl Engine {
         }
     }
 
+    /// Get the next track ready so it starts with no gap. Soloist: put it
+    /// in Spotify's queue, which plays straight after the current track.
     pub fn preload(&self, uri: &str) {
-        if let Inner::Librespot(b) = &self.inner {
-            if let Ok(id) = SpotifyUri::from_uri(uri) {
-                b.player.preload(id);
+        match &self.inner {
+            Inner::Librespot(b) => {
+                if let Ok(id) = SpotifyUri::from_uri(uri) {
+                    b.player.preload(id);
+                }
+            }
+            Inner::Soloist(b) => {
+                let mut st = b.state.lock();
+                if st.queued.as_deref() == Some(uri) || st.requested.as_deref() == Some(uri) || !st.active {
+                    return;
+                }
+                st.queued = Some(uri.to_string());
+                drop(st);
+                b.sol.add_to_queue(uri);
             }
         }
+    }
+
+    /// Soloist plays its own queue (preloads); Riff should top it up.
+    pub fn wants_preload(&self) -> bool {
+        matches!(self.inner, Inner::Soloist(_))
     }
 
     pub fn play(&self) {
@@ -123,6 +141,14 @@ impl Engine {
     }
 
     /// 0.0 ..= 1.0
+    /// Mirror Riff's shuffle onto the Connect device (Spotify's apps show it).
+    pub fn set_shuffle(&self, on: bool) {
+        if let Inner::Soloist(b) = &self.inner {
+            b.state.lock().want_shuffle = on;
+            b.sol.send_pub("set_shuffle", serde_json::json!({ "enabled": on }));
+        }
+    }
+
     pub fn set_volume(&self, v: f32) {
         if self.silent {
             return;
@@ -253,6 +279,17 @@ struct SolState {
     /// Volume Riff wants (0-100). Soloist ignores set_volume until it is the
     /// active device, so it is re-applied whenever it becomes active.
     want_volume: Option<u8>,
+    /// Riff's shuffle, mirrored onto Soloist so Spotify's own apps show it
+    /// (harmless: Soloist only ever has a one-track context).
+    want_shuffle: bool,
+    /// The next track, already in Spotify's queue for a gapless start.
+    queued: Option<String>,
+    /// Soloist moved into `queued` on its own: Riff's load of it must not
+    /// restart it.
+    handoff: Option<String>,
+    /// Ignore option reports until then: right after Riff takes over they
+    /// still describe the previous app's session.
+    options_quiet_until: Option<std::time::Instant>,
 }
 
 impl SolState {
@@ -322,6 +359,24 @@ impl SoloistBackend {
     fn load(&self, uri: &str, play: bool, position_ms: u32) {
         {
             let mut st = self.state.lock();
+            if play && st.handoff.as_deref() == Some(uri) {
+                // Already playing, gaplessly, from the queue.
+                st.handoff = None;
+                st.requested = Some(uri.to_string());
+                st.pending = None;
+                return;
+            }
+            if play && st.queued.as_deref() == Some(uri) && position_ms == 0 {
+                // Skipped to the track that's queued: step into the queue
+                // (playing it by URI would leave it queued to play again).
+                st.queued = None;
+                st.requested = Some(uri.to_string());
+                st.pending = None;
+                drop(st);
+                self.sol.next();
+                return;
+            }
+            st.handoff = None;
             st.requested = Some(uri.to_string());
             if !play {
                 st.pending = Some((uri.to_string(), position_ms));
@@ -411,6 +466,29 @@ fn translate(v: &Value, st: &Mutex<SolState>, tx: &UnboundedSender<PlayerEvent>,
     let emit = |ev: PlayerEvent| {
         let _ = tx.send(ev);
     };
+    // Shuffle / repeat changed from another Spotify app (phone, desktop)
+    // while Riff plays: take it over as Riff's own mode. Repeat is then turned
+    // back off on Soloist, which would otherwise loop its one-track context.
+    let quiet = s.options_quiet_until.is_some_and(|t| t > std::time::Instant::now());
+    if s.active && !quiet {
+        if let Some(o) = v.get("options") {
+            if let Some(sh) = o.get("shuffle").and_then(|b| b.as_bool()) {
+                if sh != s.want_shuffle {
+                    s.want_shuffle = sh;
+                    emit(PlayerEvent::ShuffleChanged { shuffle: sh });
+                }
+            }
+            match o.get("repeat").and_then(|r| r.as_str()) {
+                Some(r @ ("context" | "track")) => {
+                    emit(PlayerEvent::RepeatChanged { context: r == "context", track: r == "track" });
+                    for c in ["set_repeat_context", "set_repeat_track"] {
+                        let _ = cmd.send(serde_json::json!({ "type": "command", "command": c, "enabled": false }));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     match ty {
         "device_changed" | "auth_state" => {
             if let Some(a) = v.get("is_active").and_then(|b| b.as_bool()) {
@@ -426,6 +504,7 @@ fn translate(v: &Value, st: &Mutex<SolState>, tx: &UnboundedSender<PlayerEvent>,
                     }
                 }
                 if became_active {
+                    s.options_quiet_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
                     if let Some(vol) = s.want_volume {
                         let _ = cmd.send(serde_json::json!({ "type": "command", "command": "set_volume", "volume": vol }));
                     }
@@ -435,9 +514,10 @@ fn translate(v: &Value, st: &Mutex<SolState>, tx: &UnboundedSender<PlayerEvent>,
                     // repeat-context on, a one-track context loops instead of
                     // ending, so Riff's next song never comes (and Spotify's
                     // app shows repeat on). Turn them all off.
-                    for c in ["set_repeat_context", "set_repeat_track", "set_shuffle"] {
+                    for c in ["set_repeat_context", "set_repeat_track"] {
                         let _ = cmd.send(serde_json::json!({ "type": "command", "command": c, "enabled": false }));
                     }
+                    let _ = cmd.send(serde_json::json!({ "type": "command", "command": "set_shuffle", "enabled": s.want_shuffle }));
                 }
             }
         }
@@ -452,6 +532,11 @@ fn translate(v: &Value, st: &Mutex<SolState>, tx: &UnboundedSender<PlayerEvent>,
                 // change it caused never matches here.)
                 if let (Some(prev), Some(req)) = (prev, s.requested.clone()) {
                     if prev == req && u != req && s.pending.is_none() && s.active {
+                        if s.queued.as_deref() == Some(u.as_str()) {
+                            // Gapless: the queued next track started by itself.
+                            s.queued = None;
+                            s.handoff = Some(u.clone());
+                        }
                         if let Some(track_id) = id(&req) {
                             emit(PlayerEvent::EndOfTrack { play_request_id: 0, track_id });
                         }

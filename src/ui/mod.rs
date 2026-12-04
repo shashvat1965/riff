@@ -5,6 +5,7 @@ mod library;
 pub mod menu;
 pub mod popup;
 mod pages;
+mod fullplayer;
 mod player;
 pub mod podcast;
 mod queue;
@@ -120,8 +121,8 @@ impl Root {
         round: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        match self.image(url, f32::from(size), cx) {
-            Some(image) => cover_img(image, size, radius, round).into_any_element(),
+        match self.image_faded(url, f32::from(size), cx) {
+            Some((image, alpha)) => cover_img_faded(image, size, radius, round, alpha).into_any_element(),
             None => placeholder_cover(size, radius, round, if round { "user" } else { "music" })
                 .into_any_element(),
         }
@@ -325,6 +326,7 @@ impl Root {
             return;
         }
         match (ks.key.as_str(), ks.modifiers.platform) {
+            ("escape", _) if self.fullscreen => self.toggle_fullscreen(window, cx),
             ("escape", _) => self.close_menu(cx),
             ("k", true) | ("l", true) => {
                 self.navigate(Route::Search, window, cx);
@@ -375,13 +377,18 @@ pub fn fraction(bounds: gpui::Bounds<Pixels>, x: Pixels) -> f32 {
 }
 
 pub fn cover_img(image: Arc<gpui::RenderImage>, size: Pixels, radius: Pixels, round: bool) -> Div {
+    cover_img_faded(image, size, radius, round, 1.)
+}
+
+/// `cover_img` with the picture at `alpha` over its backing (fade-in).
+pub fn cover_img_faded(image: Arc<gpui::RenderImage>, size: Pixels, radius: Pixels, round: bool, alpha: f32) -> Div {
     // Fixed clip box: a bare img lays out at its intrinsic aspect, so wide or portrait
     // art (playlist photos, artist portraits) spilled out of its square.
-    let i = img(image).size(size).flex_none().object_fit(ObjectFit::Cover);
+    let i = img(image).size(size).flex_none().object_fit(ObjectFit::Cover).opacity(alpha);
     // gpui's overflow clip is rectangular, so the img carries the rounding itself.
     let i = if round { i.rounded_full() } else { i.rounded(radius) };
     // Dark backing so transparent art (e.g. text logos) still reads as a tile.
-    let boxed = div().size(size).flex_none().overflow_hidden().bg(gpui::rgb(0x282828));
+    let boxed = div().size(size).flex_none().overflow_hidden().bg(theme::highlight());
     if round { boxed.rounded_full().child(i) } else { boxed.rounded(radius).child(i) }
 }
 
@@ -417,24 +424,64 @@ impl Render for Root {
         if let Some((url, step)) = self.login_prompt.clone() {
             return self.render_login(url, step).into_any_element();
         }
+        let takeover = if self.mini.is_some() {
+            Some(self.render_mini(window, cx))
+        } else if self.fullscreen {
+            Some(self.render_fullscreen(window, cx))
+        } else {
+            None
+        };
+        if let Some(view) = takeover {
+            return div()
+                .id("root")
+                .key_context("Root")
+                .track_focus(&self.root_focus)
+                .on_key_down(cx.listener(Self::on_root_key))
+                .on_mouse_move(cx.listener(Self::on_drag_move))
+                .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    if this.drag.is_some() {
+                        this.end_drag(cx)
+                    }
+                }))
+                .relative()
+                .size_full()
+                .bg(theme::base())
+                .text_color(theme::text())
+                .font_family(theme::FONT)
+                .text_sm()
+                .child(view)
+                .into_any_element();
+        }
         let top = self.render_top_bar(window, cx).into_any_element();
         let library = self.render_library(cx).into_any_element();
+        self.panel_v = self.panel_value();
         let main = self.render_main(window, cx);
-        let right = self.right_panel.then(|| {
-            if self.friends_view {
+        let main = self.page_fade(main);
+        let pv = self.panel_v;
+        let right = (pv > 0.001).then(|| {
+            let panel = if self.friends_view {
                 self.render_friends_panel(cx).into_any_element()
             } else if self.queue_view {
                 self.render_queue_panel(cx).into_any_element()
             } else {
                 self.render_now_playing_panel(cx).into_any_element()
-            }
+            };
+            // Slides open/closed: the slot grows from nothing (eating the 8 px gap too).
+            div()
+                .flex_none()
+                .h_full()
+                .w(px(320. * pv))
+                .ml(px(-8. * (1. - pv)))
+                .overflow_hidden()
+                .child(div().h_full().w(px(320.)).opacity(pv.powf(0.5)).child(panel))
+                .into_any_element()
         });
         let menu = self.render_menu(cx);
         let popup = self.render_popup(window, cx);
         let settings = self.render_settings(window, cx);
         let bar = self.render_player_bar(cx).into_any_element();
 
-        div()
+        let root = div()
             .id("root")
             .key_context("Root")
             .track_focus(&self.root_focus)
@@ -477,7 +524,75 @@ impl Render for Root {
             .children(menu)
             .children(popup)
             .children(settings)
-            .into_any_element()
+            .into_any_element();
+        if std::mem::take(&mut self.animating) {
+            window.request_animation_frame();
+        }
+        root
+    }
+}
+
+fn ease_out_cubic(t: f32) -> f32 {
+    1. - (1. - t.clamp(0., 1.)).powi(3)
+}
+
+impl Root {
+    /// The right panel's openness this frame, eased; restarts from wherever
+    /// it is when the panel is toggled mid-animation.
+    fn panel_value(&mut self) -> f32 {
+        const DUR: f32 = 0.24;
+        let value = |(target, from, at): (bool, f32, std::time::Instant)| {
+            let to = if target { 1. } else { 0. };
+            from + (to - from) * ease_out_cubic(at.elapsed().as_secs_f32() / DUR)
+        };
+        // No slide at launch: the panel is just there.
+        if crate::RENDERS.load(std::sync::atomic::Ordering::Relaxed) < 3 {
+            let v = if self.right_panel { 1. } else { 0. };
+            self.panel_anim = (self.right_panel, v, std::time::Instant::now() - std::time::Duration::from_secs(5));
+            return v;
+        }
+        if self.panel_anim.0 != self.right_panel {
+            let now = value(self.panel_anim);
+            self.panel_anim = (self.right_panel, now, std::time::Instant::now());
+        }
+        if self.panel_anim.2.elapsed().as_secs_f32() < DUR {
+            self.animating = true;
+        }
+        value(self.panel_anim)
+    }
+
+    /// Fade (and lift 8 px) the main view in whenever what it shows changes:
+    /// a new page, or a page's content replacing its loading skeleton.
+    fn page_fade(&mut self, main: AnyElement) -> AnyElement {
+        const DUR: f32 = 0.18;
+        let key = format!("{}|{}|{}", crate::app::route_key_pub(self.route()), self.main_loading(), self.lyrics_view);
+        if self.page_anim.0 != key {
+            let first = self.page_anim.0.is_empty();
+            self.page_anim = (key, std::time::Instant::now());
+            if first {
+                self.page_anim.1 -= std::time::Duration::from_secs(5);
+            }
+        }
+        let t = self.page_anim.1.elapsed().as_secs_f32() / DUR;
+        if t >= 1. {
+            return main;
+        }
+        self.animating = true;
+        let e = ease_out_cubic(t);
+        div().relative().size_full().top(px(8. * (1. - e))).opacity(e).child(main).into_any_element()
+    }
+
+    /// Whether the main view is showing a loading skeleton.
+    fn main_loading(&self) -> bool {
+        match self.route() {
+            Route::Home => matches!(self.home, crate::app::Load::Loading),
+            Route::Artist(id) => !matches!(self.artists.get(id), Some(crate::app::Load::Ready(_))),
+            Route::Episode(id) => !matches!(self.episodes.get(id), Some(crate::app::Load::Ready(_))),
+            r => match r.collection_key() {
+                Some(k) => !matches!(self.collections.get(&k), Some(crate::app::Load::Ready(_))),
+                None => false,
+            },
+        }
     }
 }
 
