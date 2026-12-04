@@ -32,6 +32,7 @@ const DEFAULT_HASHES: &[(&str, &str)] = &[
     ("searchDesktop", "dd4baf2c2759133c5422531bda654eadd8363589991778e0496abb8b9d9a40bc"),
     ("browseAll", "dbd8b55e09a58afc52eab438bc228ba28fd72ac2f2148c6c26354980e4579001"),
     ("browsePage", "6725ed9af4252225fb94a93debf333e019889f1e2ee732642a3285d0f342ed2d"),
+    ("fetchPlaylist", "9d10e82a075b6d371a5a8161fc8b1b802ca55971d52bb79d127a0251a432c57e"),
 ];
 
 static HASHES: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
@@ -179,6 +180,7 @@ fn chunks_for(op: &str) -> &'static [&'static str] {
     match op {
         "queryArtistOverview" => &["xpui-routes-artist"],
         "searchDesktop" => &["xpui-routes-search"],
+        "fetchPlaylist" => &["xpui-routes-playlist"],
         _ => &["browse-v2", "xpui-routes-search"],
     }
 }
@@ -520,6 +522,26 @@ pub struct ArtistOverview {
     pub appears_on: Vec<Album>,
 }
 
+/// The playlist owner's avatar (Spotify's header shows it before their
+/// name). The web player reads it from fetchPlaylist's `ownerV2`; one item
+/// is asked for since only the header fields are needed.
+pub async fn playlist_owner_avatar(social: &Social, id: &str) -> Result<Option<String>> {
+    let data = query(
+        social,
+        "fetchPlaylist",
+        json!({
+            "uri": format!("spotify:playlist:{id}"), "offset": 0, "limit": 1,
+            "enableWatchFeedEntrypoint": false, "includeEpisodeContentRatingsV2": false,
+        }),
+    )
+    .await?;
+    Ok(parse_owner_avatar(&data))
+}
+
+fn parse_owner_avatar(data: &Value) -> Option<String> {
+    crate::api::pick_image(&sources(at(data, "/playlistV2/ownerV2/data/avatar")), 64)
+}
+
 pub async fn artist_overview(social: &Social, id: &str) -> Result<ArtistOverview> {
     let data = query(
         social,
@@ -836,6 +858,18 @@ pub async fn browse_page(social: &Social, uri: &str) -> Result<BrowsePage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_playlist_owner_avatar() {
+        let base = crate::heal::baseline("fetchPlaylist").unwrap();
+        assert_eq!(
+            parse_owner_avatar(&base.data).as_deref(),
+            Some("https://i.scdn.co/image/ab67757000003b82f27f6f4cf4e8c0f50fb1bac6")
+        );
+        // Spotify's own playlists and users without a photo have no sources.
+        let none = json!({ "playlistV2": { "ownerV2": { "data": { "avatar": null, "name": "x" } } } });
+        assert_eq!(parse_owner_avatar(&none), None);
+    }
 
     #[test]
     fn finds_hashes_and_chunks() {

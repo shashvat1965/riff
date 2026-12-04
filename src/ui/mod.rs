@@ -589,6 +589,40 @@ impl Render for Root {
 
 const HOVER_SECS: f32 = 0.14;
 
+/// Bar heights (0..=1) of the playing equaliser `secs` into playback. Each
+/// bar mixes two sines at unrelated rates so the bounce never visibly loops,
+/// like Spotify's animated equaliser.
+pub fn eq_levels(secs: f32) -> [f32; 4] {
+    const RATE: [(f32, f32); 4] = [(1.9, 3.3), (2.6, 1.7), (2.2, 3.9), (3.1, 2.1)];
+    const PHASE: [f32; 4] = [0.0, 1.3, 2.9, 4.1];
+    let tau = std::f32::consts::TAU;
+    std::array::from_fn(|i| {
+        let (a, b) = RATE[i];
+        let w = 0.6 * (tau * a * secs + PHASE[i]).sin() + 0.4 * (tau * b * secs + PHASE[i] * 1.7).sin();
+        0.2 + 0.8 * (0.5 + 0.5 * w)
+    })
+}
+
+impl Root {
+    /// Spotify's green equaliser that bounces in place of a playing row's
+    /// number. Keeps frames coming while it is on screen.
+    pub fn playing_equalizer(&mut self, size: Pixels) -> Div {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let secs = START.get_or_init(std::time::Instant::now).elapsed().as_secs_f32();
+        self.animating = true;
+        let s = f32::from(size);
+        let bar = s / 7.;
+        div()
+            .size(size)
+            .flex_none()
+            .flex()
+            .items_end()
+            .justify_between()
+            .px(px(bar / 2.))
+            .children(eq_levels(secs).map(|l| div().w(px(bar)).h(px(s * l)).bg(theme::green())))
+    }
+}
+
 /// `c` at `t` of its opacity (a hover colour fading in over nothing).
 pub fn fade(c: impl Into<gpui::Hsla>, t: f32) -> gpui::Hsla {
     let c: gpui::Hsla = c.into();
@@ -762,5 +796,26 @@ impl Root {
                             .on_click(move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.clone()))),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::eq_levels;
+
+    #[test]
+    fn equalizer_bars_stay_visible_and_move_independently() {
+        let mut moved = [false; 4];
+        let first = eq_levels(0.);
+        for k in 0..600 {
+            let l = eq_levels(k as f32 / 60.);
+            assert!(l.iter().all(|&h| (0.2..=1.0).contains(&h)), "{l:?}");
+            for i in 0..4 {
+                moved[i] |= (l[i] - first[i]).abs() > 0.3;
+            }
+            // Never all the same height: it should read as separate bars.
+            assert!(l.iter().any(|&h| (h - l[0]).abs() > 0.01));
+        }
+        assert!(moved.iter().all(|&m| m));
     }
 }

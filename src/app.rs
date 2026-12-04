@@ -1566,7 +1566,7 @@ impl Root {
                     .clone()
                     .filter(|d| !d.is_empty())
                     .map(|d| strip_html(&d).into());
-                Load::Ready(self.make_collection(
+                let c = self.make_collection(
                     route.clone(),
                     "Playlist",
                     p.name.clone().into(),
@@ -1575,7 +1575,9 @@ impl Root {
                     p.image(640),
                     tracks,
                     true,
-                ))
+                );
+                self.load_owner_avatar(key.to_string(), p.id.clone(), p.owner.id.clone(), cx);
+                Load::Ready(c)
             }
             Ok((_, Some(a), tracks)) => {
                 let artist = a.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
@@ -1628,6 +1630,39 @@ impl Root {
             }
             Err(e) => Load::Failed(format!("{e:#}")),
         }
+    }
+
+    /// The playlist owner's avatar for the header: Spotify's own API first
+    /// (it has it inline with the playlist), the Web API's user profile if
+    /// that fails. No avatar is fine: the header just shows the name.
+    fn load_owner_avatar(&mut self, key: String, playlist_id: String, owner_id: String, cx: &mut Context<Self>) {
+        let api = self.api.clone();
+        let social = self.social.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt::run(async move {
+                match crate::pathfinder::playlist_owner_avatar(&social, &playlist_id).await {
+                    Ok(url) => anyhow::Ok(url),
+                    Err(e) => {
+                        log::warn!("owner avatar via pathfinder: {e:#}; using the Web API");
+                        api.user_avatar(&owner_id).await
+                    }
+                }
+            })
+            .await;
+            let url = match res {
+                Ok(Some(url)) => url,
+                Ok(None) => return,
+                Err(e) => return log::warn!("owner avatar: {e:#}"),
+            };
+            this.update(cx, |this, cx| {
+                if let Some(Load::Ready(c)) = this.collections.get_mut(&key) {
+                    c.avatar = Some(url);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Artist avatar + "More by" row for an album page; failures are ignored.

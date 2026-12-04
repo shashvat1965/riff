@@ -1,5 +1,5 @@
 //! Cover-art cache: downloads on tokio, decodes once, and extracts an
-//! average color for the gradient headers (the way Spotify tints pages).
+//! tint colour for the gradient headers (the way Spotify tints pages).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -299,33 +299,92 @@ fn decode(bytes: &[u8], cap: u32, tilt: Option<f32>) -> anyhow::Result<(RenderIm
     Ok((RenderImage::new(smallvec::smallvec![image::Frame::new(data)]).release_after_upload(), color))
 }
 
-/// Average color of a downscaled image, pushed toward a saturated, mid-dark
-/// tone so white text stays readable on top of it.
+/// The tint for a cover, from a 32px thumbnail (see `cover_color`).
 fn average_color(img: &image::DynamicImage) -> Hsla {
-    let fallback = Hsla { h: 0.0, s: 0.0, l: 0.33, a: 1.0 };
-    let small = img.thumbnail(24, 24).to_rgb8();
-    let (mut r, mut g, mut b, mut n) = (0u64, 0u64, 0u64, 0u64);
-    for p in small.pixels() {
-        r += p[0] as u64;
-        g += p[1] as u64;
-        b += p[2] as u64;
-        n += 1;
-    }
-    if n == 0 {
-        return fallback;
-    }
-    let rgba = Rgba {
-        r: r as f32 / n as f32 / 255.0,
-        g: g as f32 / n as f32 / 255.0,
-        b: b as f32 / n as f32 / 255.0,
-        a: 1.0,
-    };
-    let mut hsla: Hsla = rgba.into();
-    hsla.s = (hsla.s * 1.3).min(0.75);
-    hsla.l = hsla.l.clamp(0.22, 0.42);
-    hsla
+    let small = img.thumbnail(32, 32).to_rgb8();
+    let px: Vec<[u8; 3]> = small.pixels().map(|p| p.0).collect();
+    cover_color(&px)
 }
 
+const HUE_BINS: usize = 24;
+
+/// Spotify's way of tinting a page from its cover: rather than averaging
+/// (which turns most covers into grey-green mud), find the hues that cover a
+/// fair share of the image, take the most vivid of them, and then normalise
+/// it into a band that keeps white text readable. Covers with no real colour
+/// (black, white, grey) keep a muted tone of their average.
+pub fn cover_color(px: &[[u8; 3]]) -> Hsla {
+    let fallback = Hsla { h: 0.0, s: 0.0, l: 0.33, a: 1.0 };
+    if px.is_empty() {
+        return fallback;
+    }
+    let hsl: Vec<Hsla> = px
+        .iter()
+        .map(|p| Rgba { r: p[0] as f32 / 255., g: p[1] as f32 / 255., b: p[2] as f32 / 255., a: 1. }.into())
+        .collect();
+    let chroma = |p: &[u8; 3]| (p.iter().max().unwrap() - p.iter().min().unwrap()) as f32 / 255.;
+
+    // Hue histogram of the coloured pixels, weighted by how colourful each is.
+    let mut count = [0f32; HUE_BINS];
+    let mut weight = [0f32; HUE_BINS];
+    for (p, c) in px.iter().zip(&hsl) {
+        let ch = chroma(p);
+        if ch < 0.12 {
+            continue;
+        }
+        let bin = ((c.h * HUE_BINS as f32) as usize).min(HUE_BINS - 1);
+        count[bin] += 1.;
+        weight[bin] += ch;
+    }
+    let n = px.len() as f32;
+    // Neighbouring bins together, so a hue sitting on a bin edge isn't split.
+    let window = |a: &[f32; HUE_BINS], i: usize| a[(i + HUE_BINS - 1) % HUE_BINS] + a[i] + a[(i + 1) % HUE_BINS];
+    let best = (0..HUE_BINS)
+        .filter(|&i| window(&count, i) / n >= MIN_SHARE)
+        // Share times mean chroma, so a big field of colour beats a small
+        // vivid accent, and a vivid hue beats an equally big dull one.
+        .max_by(|&a, &b| window(&weight, a).total_cmp(&window(&weight, b)));
+
+    let Some(bin) = best else {
+        return muted(px);
+    };
+    let in_window = |h: f32| {
+        let b = ((h * HUE_BINS as f32) as usize).min(HUE_BINS - 1);
+        let d = (b + HUE_BINS - bin) % HUE_BINS;
+        d <= 1 || d == HUE_BINS - 1
+    };
+    let (mut r, mut g, mut b, mut k) = (0f32, 0f32, 0f32, 0f32);
+    for (p, c) in px.iter().zip(&hsl) {
+        let ch = chroma(p);
+        if ch >= 0.12 && in_window(c.h) {
+            r += p[0] as f32 * ch;
+            g += p[1] as f32 * ch;
+            b += p[2] as f32 * ch;
+            k += ch;
+        }
+    }
+    let mut c: Hsla = Rgba { r: r / k / 255., g: g / k / 255., b: b / k / 255., a: 1. }.into();
+    // Spotify's tints read more saturated than the cover's own pixels when
+    // the hue fills the cover, and quieter when it is only a patch on a
+    // mostly grey one. The lightness band keeps white text readable.
+    let dominance = ((window(&count, bin) / n - MIN_SHARE) / 0.15).clamp(0.15, 1.);
+    c.s = (c.s * 1.3 * dominance).clamp(0.12, 0.9);
+    c.l = c.l.clamp(0.30, 0.40);
+    c
+}
+
+/// A hue has to fill this much of the cover to tint the page.
+const MIN_SHARE: f32 = 0.06;
+
+/// For covers without a real colour: their average, kept quiet.
+fn muted(px: &[[u8; 3]]) -> Hsla {
+    let n = px.len() as f32;
+    let sum = px.iter().fold([0f32; 3], |a, p| [a[0] + p[0] as f32, a[1] + p[1] as f32, a[2] + p[2] as f32]);
+    let mut c: Hsla = Rgba { r: sum[0] / n / 255., g: sum[1] / n / 255., b: sum[2] / n / 255., a: 1. }.into();
+    c.s = c.s.min(0.3);
+    c.l = c.l.clamp(0.25, 0.40);
+    c
+}
 
 #[cfg(test)]
 mod tests {
@@ -340,5 +399,61 @@ mod tests {
         assert_eq!(out.get_pixel(0, 0).0[3], 0);
         assert_eq!(split_tilt(&tilt_url("https://x/y", 25.)), ("https://x/y", Some(25.)));
         assert_eq!(split_tilt("https://x/y"), ("https://x/y", None));
+    }
+
+    fn rgb(h: f32, s: f32, l: f32) -> [u8; 3] {
+        let c = Rgba::from(Hsla { h: h / 360., s, l, a: 1. });
+        [(c.r * 255.).round() as u8, (c.g * 255.).round() as u8, (c.b * 255.).round() as u8]
+    }
+
+    fn cover(parts: &[([u8; 3], usize)]) -> Vec<[u8; 3]> {
+        parts.iter().flat_map(|&(p, n)| std::iter::repeat_n(p, n)).collect()
+    }
+
+    fn hue_deg(c: Hsla) -> f32 {
+        c.h * 360.
+    }
+
+    #[test]
+    fn a_big_field_of_colour_beats_a_small_vivid_accent() {
+        // The New Abnormal: mostly muted teal, with orange and yellow bits.
+        let px = cover(&[(rgb(188., 0.45, 0.45), 600), (rgb(30., 0.95, 0.5), 150), ([20, 20, 20], 274)]);
+        let c = cover_color(&px);
+        assert!((hue_deg(c) - 188.).abs() < 6., "{}", hue_deg(c));
+    }
+
+    #[test]
+    fn a_vivid_hue_beats_an_equally_big_dull_one() {
+        let px = cover(&[(rgb(0., 0.9, 0.45), 300), (rgb(120., 0.15, 0.5), 300), ([240, 240, 240], 424)]);
+        assert!(hue_deg(cover_color(&px)).min(360. - hue_deg(cover_color(&px))) < 6.);
+    }
+
+    #[test]
+    fn reds_either_side_of_zero_stay_together() {
+        let px = cover(&[(rgb(355., 0.8, 0.45), 200), (rgb(5., 0.8, 0.45), 200), (rgb(220., 0.5, 0.45), 300)]);
+        let h = hue_deg(cover_color(&px));
+        assert!(h < 8. || h > 352., "{h}");
+    }
+
+    #[test]
+    fn a_rare_hue_does_not_tint_the_page() {
+        // 2% red on a grey cover: below the share threshold, so it stays muted.
+        let px = cover(&[(rgb(0., 1., 0.5), 20), ([90, 90, 100], 1004)]);
+        let c = cover_color(&px);
+        assert!(c.s <= 0.3, "{c:?}");
+    }
+
+    #[test]
+    fn tints_land_in_the_readable_band() {
+        for px in [
+            cover(&[(rgb(220., 0.9, 0.08), 1024)]), // near-black navy
+            cover(&[(rgb(60., 0.9, 0.85), 1024)]),  // pale yellow
+            cover(&[([250, 250, 250], 1024)]),      // white
+            cover(&[([0, 0, 0], 1024)]),            // black
+        ] {
+            let c = cover_color(&px);
+            assert!((0.25..=0.40).contains(&c.l) && c.s <= 0.9, "{c:?}");
+        }
+        assert_eq!(cover_color(&[]).s, 0.);
     }
 }

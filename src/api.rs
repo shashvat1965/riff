@@ -743,6 +743,16 @@ impl Api {
         ))
     }
 
+    /// A user's profile picture (the Web API's `users/{id}` images).
+    pub async fn user_avatar(&self, id: &str) -> Result<Option<String>> {
+        #[derive(Deserialize)]
+        struct User {
+            #[serde(default)]
+            images: Vec<Image>,
+        }
+        Ok(pick_image(&self.get::<User>(&format!("users/{id}")).await?.images, 64))
+    }
+
     pub async fn artist_info(&self, id: &str) -> Result<Artist> {
         self.get(&format!("artists/{id}")).await
     }
