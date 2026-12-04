@@ -22,19 +22,78 @@ pub enum SearchFilter {
     Playlists,
     Podcasts,
     Episodes,
+    Audiobooks,
+    Genres,
 }
 
 impl SearchFilter {
-    const ALL: [(SearchFilter, &'static str); 7] = [
-        // Spotify's order and wording.
-        (SearchFilter::All, "All"),
-        (SearchFilter::Artists, "Artists"),
-        (SearchFilter::Songs, "Songs"),
-        (SearchFilter::Playlists, "Playlists"),
-        (SearchFilter::Albums, "Albums"),
-        (SearchFilter::Podcasts, "Podcasts & Shows"),
-        (SearchFilter::Episodes, "Episodes"),
+    /// The order used when Spotify doesn't send one.
+    const DEFAULT_ORDER: [SearchFilter; 9] = [
+        SearchFilter::All,
+        SearchFilter::Artists,
+        SearchFilter::Songs,
+        SearchFilter::Playlists,
+        SearchFilter::Albums,
+        SearchFilter::Podcasts,
+        SearchFilter::Episodes,
+        SearchFilter::Audiobooks,
+        SearchFilter::Genres,
     ];
+
+    /// Spotify's wording.
+    pub fn label(self) -> &'static str {
+        match self {
+            SearchFilter::All => "All",
+            SearchFilter::Songs => "Songs",
+            SearchFilter::Artists => "Artists",
+            SearchFilter::Albums => "Albums",
+            SearchFilter::Playlists => "Playlists",
+            SearchFilter::Podcasts => "Podcasts & Shows",
+            SearchFilter::Episodes => "Episodes",
+            SearchFilter::Audiobooks => "Audiobooks",
+            SearchFilter::Genres => "Genres & Moods",
+        }
+    }
+}
+
+/// The chips for a result set, in Spotify's order for the query: All, then
+/// its `chipOrder` (TRACKS, ARTISTS, ...; it puts Artists first for a band's
+/// name), then any chip it left out in the default order. Spotify's single
+/// "Podcasts & Shows" chip covers PODCASTS and EPISODES; Riff keeps a
+/// separate Episodes chip right after it. Audiobooks and Genres only come
+/// from the private API, so their chips hide when empty.
+pub fn chip_order(order: &[String], results: &crate::api::SearchResults) -> Vec<SearchFilter> {
+    let mut out = vec![SearchFilter::All];
+    let push = |f: SearchFilter, out: &mut Vec<SearchFilter>| {
+        if !out.contains(&f) {
+            out.push(f);
+        }
+    };
+    for name in order {
+        match name.as_str() {
+            "TRACKS" => push(SearchFilter::Songs, &mut out),
+            "ARTISTS" => push(SearchFilter::Artists, &mut out),
+            "ALBUMS" => push(SearchFilter::Albums, &mut out),
+            "PLAYLISTS" => push(SearchFilter::Playlists, &mut out),
+            "PODCASTS" | "EPISODES" => {
+                push(SearchFilter::Podcasts, &mut out);
+                push(SearchFilter::Episodes, &mut out);
+            }
+            "AUDIOBOOKS" => push(SearchFilter::Audiobooks, &mut out),
+            "GENRES" => push(SearchFilter::Genres, &mut out),
+            // VIDEOS, USERS, ...: no chip in Riff.
+            _ => {}
+        }
+    }
+    for f in SearchFilter::DEFAULT_ORDER {
+        push(f, &mut out);
+    }
+    out.retain(|f| match f {
+        SearchFilter::Audiobooks => !results.audiobooks.is_empty(),
+        SearchFilter::Genres => !results.genres.is_empty(),
+        _ => true,
+    });
+    out
 }
 
 #[derive(Clone)]
@@ -232,9 +291,14 @@ impl Root {
 
     fn render_search_chips(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let current = self.search_ui.filter;
-        let mut row = div().flex().flex_none().gap_2().px_6().pt_4().pb_2();
-        for (ix, (filter, label)) in SearchFilter::ALL.into_iter().enumerate() {
-            row = row.child(chip(("search-chip", ix), label, current == filter).on_click(cx.listener(
+        let chips = match &self.search {
+            Some(Load::Ready(r)) => chip_order(&r.chip_order, r),
+            _ => SearchFilter::DEFAULT_ORDER[..7].to_vec(),
+        };
+        // Nine chips overflow a narrow main panel: scroll sideways, as Spotify's row does.
+        let mut row = div().id("search-chips").overflow_x_scroll().flex().flex_none().gap_2().px_6().pt_4().pb_2();
+        for (ix, filter) in chips.into_iter().enumerate() {
+            row = row.child(chip(("search-chip", ix), filter.label(), current == filter).on_click(cx.listener(
                 move |this, _, _, cx| {
                     this.search_ui.filter = filter;
                     cx.notify();
@@ -346,6 +410,7 @@ impl Root {
                     && results.playlists.is_empty()
                     && results.shows.is_empty()
                     && results.episodes.is_empty()
+                    && results.audiobooks.is_empty()
             }
             SearchFilter::Songs => results.tracks.is_empty(),
             SearchFilter::Artists => results.artists.is_empty(),
@@ -353,6 +418,8 @@ impl Root {
             SearchFilter::Playlists => results.playlists.is_empty(),
             SearchFilter::Podcasts => results.shows.is_empty(),
             SearchFilter::Episodes => results.episodes.is_empty(),
+            SearchFilter::Audiobooks => results.audiobooks.is_empty(),
+            SearchFilter::Genres => results.genres.is_empty(),
         };
         if empty {
             return div()
@@ -388,6 +455,11 @@ impl Root {
                 }
                 list.into_any_element()
             }
+            SearchFilter::Audiobooks => {
+                self.render_card_grid(34, results.audiobooks.iter().map(Tile::audiobook).collect(), cx)
+            }
+            // Spotify shows genres here as cards (artwork, name under it), not Browse tiles.
+            SearchFilter::Genres => self.render_card_grid(35, results.genres.iter().map(Tile::browse).collect(), cx),
         }
     }
 
@@ -519,6 +591,7 @@ impl Root {
             ("Playlists", results.playlists.iter().map(Tile::playlist).collect()),
             ("Podcasts", results.shows.iter().map(Tile::show).collect()),
             ("Episodes", results.episodes.iter().filter_map(Tile::episode).collect()),
+            ("Audiobooks", results.audiobooks.iter().map(Tile::audiobook).collect()),
         ];
         for (i, (title, tiles)) in sections.into_iter().enumerate() {
             if !tiles.is_empty() {
@@ -768,6 +841,27 @@ fn top_result_card(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chips_follow_spotifys_order() {
+        let mut r = crate::api::SearchResults::default();
+        let order: Vec<String> =
+            ["TRACKS", "VIDEOS", "ARTISTS", "PLAYLISTS", "ALBUMS", "EPISODES", "PODCASTS", "AUDIOBOOKS", "GENRES"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+        use SearchFilter::*;
+        // No audiobooks/genres in the results: their chips hide.
+        assert_eq!(chip_order(&order, &r), [All, Songs, Artists, Playlists, Albums, Podcasts, Episodes]);
+        r.audiobooks.push(serde_json::from_value(serde_json::json!({"id": "b", "name": "B"})).unwrap());
+        r.genres.push(crate::pathfinder::BrowseTile { title: "G".into(), image: None, color: None, uri: "spotify:page:g".into() });
+        assert_eq!(chip_order(&order, &r), [All, Songs, Artists, Playlists, Albums, Podcasts, Episodes, Audiobooks, Genres]);
+        // Artists first for a band; missing types follow in the default order.
+        let order = vec!["ARTISTS".to_string(), "GENRES".to_string()];
+        assert_eq!(chip_order(&order, &r), [All, Artists, Genres, Songs, Playlists, Albums, Podcasts, Episodes, Audiobooks]);
+        // The Web API sends no order.
+        assert_eq!(chip_order(&[], &r), SearchFilter::DEFAULT_ORDER);
+    }
 
     #[test]
     fn category_color_is_stable_and_in_range() {

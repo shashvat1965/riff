@@ -7,6 +7,7 @@ mod images;
 mod media;
 mod menus;
 mod heal;
+mod history;
 mod pathfinder;
 mod persist;
 mod rt;

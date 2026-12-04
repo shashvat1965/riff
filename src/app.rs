@@ -141,6 +141,10 @@ impl Tile {
             kind: TileKind::Show,
         }
     }
+    /// An audiobook card: its authors underneath, as in Spotify's search.
+    pub fn audiobook(s: &Show) -> Self {
+        Tile { subtitle: s.publisher.clone().into(), ..Tile::show(s) }
+    }
     /// An episode card: date and length underneath, as on Spotify's Home.
     pub fn episode(t: &Track) -> Option<Self> {
         let ep = t.episode.as_ref()?;
@@ -517,6 +521,14 @@ pub struct Root {
     pub right_panel: bool,
     /// Right panel shows the Queue instead of Now playing.
     pub queue_view: bool,
+    /// Which tab of the queue panel is showing.
+    pub queue_tab: crate::ui::queue::QueueTab,
+    /// The Web API's recently-played list, newest first.
+    pub server_recent: Vec<crate::history::Played>,
+    /// When `server_recent` was last fetched, to refresh it on opening the tab.
+    pub server_recent_at: Option<Instant>,
+    /// Tracks that started playing in Riff (persisted).
+    pub play_history: crate::history::History,
     /// Right panel shows Friend activity (wins over `queue_view`).
     pub friends_view: bool,
     pub social: std::sync::Arc<crate::social::Social>,
@@ -610,6 +622,10 @@ impl Root {
             about: None,
             engine_task: None,
             right_panel: true,
+            queue_tab: Default::default(),
+            server_recent: Vec::new(),
+            server_recent_at: None,
+            play_history: crate::history::History::load(),
             friends_view: false,
             social: std::sync::Arc::new(crate::social::Social::new(crate::social::http_client())),
             friends: None,
@@ -880,7 +896,8 @@ impl Root {
                         playlists: pl?,
                         albums: al.unwrap_or_else(|e| { log::warn!("saved albums: {e:#}"); Vec::new() }),
                         artists: ar.unwrap_or_else(|e| { log::warn!("followed artists: {e:#}"); Vec::new() }),
-                        recent: recent.unwrap_or_else(|e| { log::warn!("recently played: {e:#}"); Vec::new() }),
+                        recent_plays: recent.unwrap_or_else(|e| { log::warn!("recently played: {e:#}"); Vec::new() }),
+                        recent: Vec::new(),
                         top_artists: top_artists.unwrap_or_else(|e| { log::warn!("top artists: {e:#}"); Vec::new() }),
                         top_tracks: top_tracks.unwrap_or_else(|e| { log::warn!("top tracks: {e:#}"); Vec::new() }),
                         liked_count: liked_count.ok(),
@@ -1096,10 +1113,16 @@ impl Root {
             tiles.insert(1, Tile::your_episodes(snap.episode_count.map(|n| n as usize)));
         }
         tiles.extend(snap.shows.iter().map(Tile::show));
+        self.server_recent = if snap.recent_plays.is_empty() {
+            // An older snapshot has no play times: they sort after local plays.
+            snap.recent.iter().map(|t| crate::history::Played { at_ms: 0, track: t.clone() }).collect()
+        } else {
+            snap.recent_plays.clone()
+        };
         self.home = Load::Ready(build_home(
             &tiles,
             &snap.albums,
-            snap.recent.clone(),
+            self.server_recent.iter().map(|p| p.track.clone()).collect(),
             snap.top_artists.clone(),
             snap.top_tracks.clone(),
             &snap.made_for_you,
@@ -2018,6 +2041,7 @@ impl Root {
                 self.play_notice = None;
                 self.play_failures = 0;
                 self.playback.set_position(position_ms as u64, true);
+                self.note_played();
             }
             PlayerEvent::Paused { track_id, position_ms, .. } if is_current(&track_id) => {
                 self.playback.set_position(position_ms as u64, false);
@@ -2500,10 +2524,14 @@ struct Snapshot {
     playlists: Vec<Playlist>,
     albums: Vec<Album>,
     artists: Vec<Artist>,
+    /// Older snapshots: plays without times. Newer ones fill `recent_plays`.
+    #[serde(default)]
     recent: Vec<Track>,
     top_artists: Vec<Artist>,
     top_tracks: Vec<Track>,
     liked_count: Option<u32>,
+    #[serde(default)]
+    recent_plays: Vec<crate::history::Played>,
     /// Added later: older snapshot files don't have it.
     #[serde(default)]
     made_for_you: Vec<Playlist>,

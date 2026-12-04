@@ -316,6 +316,13 @@ pub struct SearchResults {
     pub playlists: Vec<Playlist>,
     pub shows: Vec<Show>,
     pub episodes: Vec<Track>,
+    /// Audiobooks are shows; `publisher` holds the authors.
+    pub audiobooks: Vec<Show>,
+    /// "Genres & Moods": browse pages (`spotify:page:...`).
+    pub genres: Vec<crate::pathfinder::BrowseTile>,
+    /// Spotify's chip order for this query (its `chipOrder` type names,
+    /// e.g. "ARTISTS"); empty from the Web API.
+    pub chip_order: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, serde::Serialize)]
@@ -765,9 +772,10 @@ impl Api {
         Ok(self.get::<Rel>(&format!("artists/{id}/related-artists")).await?.artists)
     }
 
-    pub async fn recently_played(&self) -> Result<Vec<Track>> {
+    /// The last 50 plays, newest first, with when each was played.
+    pub async fn recently_played(&self) -> Result<Vec<crate::history::Played>> {
         let raw: Paging<Value> = self.get("me/player/recently-played?limit=50").await?;
-        Ok(raw.items.into_iter().filter_map(parse_item).collect())
+        Ok(raw.items.into_iter().filter_map(parse_played).collect())
     }
 
     pub async fn top_artists(&self) -> Result<Vec<Artist>> {
@@ -830,6 +838,7 @@ impl Api {
                 .episodes
                 .map(|p| p.items.iter().filter_map(|v| episode_track(v, None)).collect())
                 .unwrap_or_default(),
+            ..Default::default()
         })
     }
 
@@ -1119,6 +1128,12 @@ pub fn html_to_text(html: &str) -> String {
 /// Playlist / library items wrap the track (`track`, or `item` in newer API
 /// responses) with `added_at`; episodes become episode Tracks, local files
 /// are skipped.
+/// A recently-played item: `{track, played_at}`.
+fn parse_played(v: Value) -> Option<crate::history::Played> {
+    let at_ms = v.get("played_at").and_then(|a| a.as_str()).and_then(crate::history::parse_played_at).unwrap_or(0);
+    Some(crate::history::Played { at_ms, track: parse_item(v)? })
+}
+
 fn parse_item(mut v: Value) -> Option<Track> {
     let added_at = v.get("added_at").and_then(|a| a.as_str()).map(str::to_string);
     let inner = match v.get_mut("track") {

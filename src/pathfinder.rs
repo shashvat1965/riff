@@ -660,7 +660,7 @@ pub async fn search(social: &Social, q: &str) -> Result<SearchResults> {
             "offset": 0,
             "limit": 20,
             "numberOfTopResults": 5,
-            "includeAudiobooks": false,
+            "includeAudiobooks": true,
             "includePreReleases": false,
             "includeAuthors": false,
             "includeEpisodeContentRatingsV2": false,
@@ -680,7 +680,45 @@ fn parse_search(s: &Value) -> SearchResults {
         playlists: items(at(s, "/playlists")).iter().filter_map(playlist).collect(),
         shows: items(at(s, "/podcasts")).iter().filter_map(show).collect(),
         episodes: items(at(s, "/episodes")).iter().filter_map(episode).collect(),
+        audiobooks: items(at(s, "/audiobooks")).iter().filter_map(audiobook).collect(),
+        genres: items(at(s, "/genres")).iter().filter_map(genre).collect(),
+        chip_order: items(at(s, "/chipOrder")).iter().filter_map(|c| text(c, "/typeName")).collect(),
     }
+}
+
+/// A search-result audiobook (`spotify:show:...`), as a show whose publisher
+/// is its authors.
+fn audiobook(a: &Value) -> Option<Show> {
+    let a = unwrap(a);
+    let uri = text(a, "/uri")?;
+    let images: Vec<Value> =
+        sources(at(a, "/coverArt")).iter().map(|i| json!({"url": i.url, "width": i.width})).collect();
+    // `authorsV2` is a plain list; older responses had `authors: {items}`.
+    let list = |v: &'_ Value| -> Vec<Value> { v.as_array().cloned().unwrap_or_else(|| items(v).to_vec()) };
+    let mut authors: Vec<String> = list(at(a, "/authorsV2")).iter().filter_map(|x| text(x, "/name")).collect();
+    if authors.is_empty() {
+        authors = list(at(a, "/authors")).iter().filter_map(|x| text(x, "/name")).collect();
+    }
+    serde_json::from_value(json!({
+        "id": id_of(&uri),
+        "name": text(a, "/name")?,
+        "publisher": authors.join(", "),
+        "images": images,
+    }))
+    .ok()
+}
+
+/// A search-result genre. Its `spotify:genre:ID` opens as the browse page
+/// `spotify:page:ID` (the web player's /genre/ID).
+fn genre(g: &Value) -> Option<BrowseTile> {
+    let g = unwrap(g);
+    let id = id_of(&text(g, "/uri")?);
+    Some(BrowseTile {
+        title: text(g, "/name")?,
+        image: crate::api::pick_image(&sources(at(g, "/image")), 200),
+        color: hex(at(g, "/image/extractedColors/colorDark/hex")),
+        uri: format!("spotify:page:{id}"),
+    })
 }
 
 // ------------------------------------------------------------ browse
@@ -868,6 +906,28 @@ mod tests {
         let o = parse_artist_overview(&v).unwrap();
         assert_eq!((o.concerts[0].city.as_str(), o.concerts[0].venue.as_str(), o.concerts[0].time.as_str()), ("Brisbane", "Arena", "19:30"));
         assert_eq!(o.concert_count, 14);
+    }
+
+    #[test]
+    fn parses_search_audiobooks_genres_and_chip_order() {
+        let base = crate::heal::baseline("searchDesktop").unwrap();
+        let r = parse_search(at(&base.data, "/searchV2"));
+        assert!(!r.tracks.is_empty() && !r.artists.is_empty());
+        let ab = &r.audiobooks[2];
+        assert_eq!((ab.id.as_str(), ab.publisher.as_str()), ("1YxnjSNnonin2RyNE39tDj", "Allan Gallant, Bonnie Gallant"));
+        assert!(ab.image(300).is_some());
+        let g = &r.genres[0];
+        assert_eq!((g.title.as_str(), g.uri.as_str(), g.color), ("Legends of Indie India", "spotify:page:0JQ5IMCbQBLp9FkSMVNua5", Some(0x104848)));
+        assert_eq!(r.chip_order.first().map(String::as_str), Some("TRACKS"));
+        assert!(r.chip_order.iter().any(|c| c == "AUDIOBOOKS"));
+        // Old shapes: no audiobooks/genres/chipOrder keys, `authors: {items}`.
+        let old = json!({ "tracksV2": { "items": [] },
+            "audiobooks": { "items": [{ "data": { "uri": "spotify:show:B", "name": "Book",
+                "authors": { "items": [{ "name": "Ann" }] } } }] } });
+        let r = parse_search(&old);
+        assert_eq!(r.audiobooks[0].publisher, "Ann");
+        assert!(r.genres.is_empty() && r.chip_order.is_empty());
+        assert!(parse_search(&json!({})).audiobooks.is_empty());
     }
 
     #[test]

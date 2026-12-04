@@ -8,7 +8,7 @@ mod pages;
 mod fullplayer;
 mod player;
 pub mod podcast;
-mod queue;
+pub mod queue;
 mod skeleton;
 pub mod social;
 mod search;
