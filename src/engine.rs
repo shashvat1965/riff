@@ -429,6 +429,15 @@ fn translate(v: &Value, st: &Mutex<SolState>, tx: &UnboundedSender<PlayerEvent>,
                     if let Some(vol) = s.want_volume {
                         let _ = cmd.send(serde_json::json!({ "type": "command", "command": "set_volume", "volume": vol }));
                     }
+                    // Riff runs its own queue, shuffle and repeat and hands
+                    // Soloist one track at a time. Soloist's own modes carry
+                    // over from whatever app used the account last; with
+                    // repeat-context on, a one-track context loops instead of
+                    // ending, so Riff's next song never comes (and Spotify's
+                    // app shows repeat on). Turn them all off.
+                    for c in ["set_repeat_context", "set_repeat_track", "set_shuffle"] {
+                        let _ = cmd.send(serde_json::json!({ "type": "command", "command": c, "enabled": false }));
+                    }
                 }
             }
         }
