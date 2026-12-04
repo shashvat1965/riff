@@ -316,6 +316,9 @@ struct TextLayoutInner {
     lines: SmallVec<[WrappedLine; 1]>,
     line_height: Pixels,
     wrap_width: Option<Pixels>,
+    /// The width it was truncated to fit, and whether it had to be cut.
+    truncate_width: Option<Pixels>,
+    truncated: bool,
     size: Option<Size<Pixels>>,
     bounds: Option<Bounds<Pixels>>,
 }
@@ -334,7 +337,7 @@ impl TextLayout {
             .line_height
             .to_pixels(font_size.into(), window.rem_size());
 
-        let mut runs = if let Some(runs) = runs {
+        let runs = if let Some(runs) = runs {
             runs
         } else {
             vec![text_style.to_run(text.len())]
@@ -370,14 +373,26 @@ impl TextLayout {
                         (None, "".into())
                     };
 
+                // Taffy measures a node more than once (max-content first, then
+                // at its real width), so the cached layout is only reused if it
+                // was truncated for the same width, or never needed cutting and
+                // still fits. Otherwise nowrap text keeps its untruncated
+                // max-content layout and is clipped without the ellipsis.
                 if let Some(text_layout) = element_state.0.borrow().as_ref()
-                    && text_layout.size.is_some()
+                    && let Some(size) = text_layout.size
                     && (wrap_width.is_none() || wrap_width == text_layout.wrap_width)
+                    && (truncate_width == text_layout.truncate_width
+                        || (!text_layout.truncated
+                            && truncate_width.is_none_or(|w| size.width <= w)))
                 {
-                    return text_layout.size.unwrap();
+                    return size;
                 }
 
+                let len_full = text.len();
                 let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
+                // Truncate from the full runs each time: this closure can run
+                // again at a wider width after an earlier cut.
+                let mut runs = runs.clone();
                 let text = if let Some(truncate_width) = truncate_width {
                     line_wrapper.truncate_line(
                         text.clone(),
@@ -388,6 +403,7 @@ impl TextLayout {
                 } else {
                     text.clone()
                 };
+                let truncated = text.len() != len_full;
                 let len = text.len();
 
                 let Some(lines) = window
@@ -406,6 +422,8 @@ impl TextLayout {
                         len: 0,
                         line_height,
                         wrap_width,
+                        truncate_width,
+                        truncated,
                         size: Some(Size::default()),
                         bounds: None,
                     });
@@ -424,6 +442,8 @@ impl TextLayout {
                     len,
                     line_height,
                     wrap_width,
+                    truncate_width,
+                    truncated,
                     size: Some(size),
                     bounds: None,
                 });

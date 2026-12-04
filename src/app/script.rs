@@ -161,11 +161,13 @@ pub async fn run(this: WeakEntity<Root>, cx: &mut AsyncWindowContext, script: Pa
                 });
                 cx.background_executor().timer(Duration::from_millis(100)).await;
             }
-            // Show a track as current (paused) without touching the engine:
-            // fake <track id> <artist id> <position ms> <name...>
+            // Show a track as current without touching the engine, paused, or
+            // playing if the last word is `+playing` (the clock runs, no audio):
+            // fake <track id> <artist id> <position ms> <name...> [+playing]
             "fake" if a.len() >= 4 => {
                 let (tid, aid, ms) = (a[0].to_string(), a[1].to_string(), a[2].parse::<u64>().unwrap_or(0));
-                let name = a[3..].join(" ");
+                let playing = a.last() == Some(&"+playing");
+                let name = a[3..a.len() - playing as usize].join(" ");
                 let _ = this.update(cx, |root, cx| {
                     let t: Option<crate::api::Track> = serde_json::from_value(serde_json::json!({
                         "id": tid, "uri": format!("spotify:track:{tid}"), "name": name, "duration_ms": 240000,
@@ -176,8 +178,7 @@ pub async fn run(this: WeakEntity<Root>, cx: &mut AsyncWindowContext, script: Pa
                         root.playback.queue = vec![t];
                         root.playback.order = vec![0];
                         root.playback.pos = Some(0);
-                        root.playback.set_position(ms, false);
-                        root.playback.playing = false;
+                        root.playback.set_position(ms, playing);
                     }
                     cx.notify();
                 });

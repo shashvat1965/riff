@@ -954,9 +954,13 @@ impl Root {
         } else if episodes_page {
             div().min_w_0().truncate().text_sm().child(format!("{owner_line} • {count} episodes"))
         } else {
-            // Owner in bold, then saves and the song count (all white on playlists).
+            // Owner (with their round avatar, once loaded) in bold, then saves
+            // and the song count (all white on playlists).
             let mut parts = owner_line.split(" • ");
             let owner = parts.next().unwrap_or("").to_string();
+            let avatar = avatar_url
+                .is_some()
+                .then(|| div().mr_1().flex_none().child(self.cover(avatar_url.as_deref(), px(24.), px(12.), true, cx)));
             let mut line = div()
                 .flex()
                 .items_center()
@@ -964,6 +968,7 @@ impl Root {
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_sm()
+                .children(avatar)
                 .child(div().font_weight(FontWeight::BOLD).child(owner));
             for part in parts {
                 line = line.child(dot()).child(part.to_string());
@@ -1097,6 +1102,7 @@ impl Root {
         let current = self.playback.current().is_some_and(|t| t.uri == track.uri);
         let playing = current && self.playback.playing;
         let liked = self.is_liked(track);
+        let equalizer = playing.then(|| self.playing_equalizer(px(14.)));
         let cover = cols
             .cover
             .then(|| self.cover(track.image(64).as_deref(), px(40.), px(4.), false, cx));
@@ -1177,11 +1183,10 @@ impl Root {
                     .child(
                         div()
                             .group_hover("track-row", |s| s.opacity(0.))
-                            .when_else(
-                                playing,
-                                |d| d.child(icon("equalizer", px(14.), theme::green())),
-                                |d| d.child((ix + 1).to_string()),
-                            ),
+                            .child(match equalizer {
+                                Some(eq) => eq.into_any_element(),
+                                None => (ix + 1).to_string().into_any_element(),
+                            }),
                     )
                     .child(
                         div()

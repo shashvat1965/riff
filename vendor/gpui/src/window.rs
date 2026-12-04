@@ -853,6 +853,13 @@ pub struct Window {
     default_prevented: bool,
     mouse_position: Point<Pixels>,
     mouse_hit_test: HitTest,
+    /// The button held since the last mouse down, if any.
+    mouse_pressed_button: Option<MouseButton>,
+    /// A drawn frame moved different hitboxes under a still mouse (scrolling,
+    /// layout changes), so hover listeners haven't heard about it yet.
+    hover_stale: bool,
+    /// False after the mouse leaves the window, until it comes back.
+    mouse_in_window: bool,
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
@@ -1049,6 +1056,7 @@ impl Window {
                                 window.present();
                                 // drop the arena elements after present to reduce latency
                                 arena_clear_needed.clear();
+                                window.refresh_hover(cx);
                             })
                             .log_err();
                     })
@@ -1236,6 +1244,9 @@ impl Window {
             default_prevented: true,
             mouse_position,
             mouse_hit_test: HitTest::default(),
+            mouse_pressed_button: None,
+            hover_stale: false,
+            mouse_in_window: true,
             modifiers,
             capslock,
             scale_factor,
@@ -2065,7 +2076,11 @@ impl Window {
             tooltip_element = self.prepaint_tooltip(cx);
         }
 
-        self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
+        let hit_test = self.next_frame.hit_test(self.mouse_position);
+        if hit_test != self.mouse_hit_test {
+            self.hover_stale = true;
+        }
+        self.mouse_hit_test = hit_test;
 
         // Now actually paint the elements.
         self.invalidator.set_phase(DrawPhase::Paint);
@@ -3591,20 +3606,24 @@ impl Window {
             // API for the mouse position can only occur on the main thread.
             PlatformInput::MouseMove(mouse_move) => {
                 self.mouse_position = mouse_move.position;
+                self.mouse_in_window = true;
                 self.modifiers = mouse_move.modifiers;
                 PlatformInput::MouseMove(mouse_move)
             }
             PlatformInput::MouseDown(mouse_down) => {
                 self.mouse_position = mouse_down.position;
+                self.mouse_pressed_button = Some(mouse_down.button);
                 self.modifiers = mouse_down.modifiers;
                 PlatformInput::MouseDown(mouse_down)
             }
             PlatformInput::MouseUp(mouse_up) => {
                 self.mouse_position = mouse_up.position;
+                self.mouse_pressed_button = None;
                 self.modifiers = mouse_up.modifiers;
                 PlatformInput::MouseUp(mouse_up)
             }
             PlatformInput::MouseExited(mouse_exited) => {
+                self.mouse_in_window = false;
                 self.modifiers = mouse_exited.modifiers;
                 PlatformInput::MouseExited(mouse_exited)
             }
@@ -3673,6 +3692,32 @@ impl Window {
             propagate: cx.propagate_event,
             default_prevented: self.default_prevented,
         }
+    }
+
+    /// Hover listeners (`on_hover`, tooltips) only run on mouse events, so
+    /// after a scroll the row that slid under a still cursor wouldn't light
+    /// up until the mouse moved. Like browsers, replay a mouse move at the
+    /// same spot once a frame changes what's under it. Skipped while a
+    /// button is held or a drag is active, where a move means something.
+    fn refresh_hover(&mut self, cx: &mut App) {
+        if !std::mem::take(&mut self.hover_stale)
+            || !self.mouse_in_window
+            || self.mouse_pressed_button.is_some()
+            || cx.has_active_drag()
+        {
+            return;
+        }
+        // Not user input: don't extend the post-input presentation window.
+        let last_input = self.last_input_timestamp.get();
+        self.dispatch_event(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: self.mouse_position,
+                pressed_button: None,
+                modifiers: self.modifiers,
+            }),
+            cx,
+        );
+        self.last_input_timestamp.set(last_input);
     }
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {

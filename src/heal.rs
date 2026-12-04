@@ -44,6 +44,7 @@ pub fn baseline(op: &str) -> Option<Baseline> {
         "searchDesktop" => include_str!("../assets/pathfinder/searchDesktop.json"),
         "browseAll" => include_str!("../assets/pathfinder/browseAll.json"),
         "browsePage" => include_str!("../assets/pathfinder/browsePage.json"),
+        "fetchPlaylist" => include_str!("../assets/pathfinder/fetchPlaylist.json"),
         _ => return None,
     };
     let mut v: Value = serde_json::from_str(raw).ok()?;
