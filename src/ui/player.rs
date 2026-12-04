@@ -66,8 +66,8 @@ impl Root {
                             ),
                     )
                     .child(
-                        icon_button("bar-like", if liked { "check_circle" } else { "heart" }, px(16.), liked)
-                            .ml_2()
+                        bar_button("bar-like", if liked { "check_circle" } else { "add_circle" }, liked)
+                            .ml_1()
                             .when(id.is_some(), |d| {
                                 let id = id.clone().unwrap();
                                 d.on_click(cx.listener(move |this, _, _, cx| this.toggle_like(id.clone(), cx)))
@@ -95,16 +95,22 @@ impl Root {
         // ---- center: transport + progress
         let repeat_icon = if self.playback.repeat == Repeat::Track { "repeat_one" } else { "repeat" };
         let seek_bounds = self.seek_bounds.clone();
+        // Measured on open.spotify.com: 32 px buttons 8 px apart, 16 px either side of play.
         let controls = div()
             .flex()
             .items_center()
             .justify_center()
             .gap_4()
             .child(
-                toggle_with_dot("bar-shuffle", "shuffle", self.playback.shuffle)
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_shuffle(cx))),
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        toggle_with_dot("bar-shuffle", "shuffle", self.playback.shuffle)
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_shuffle(cx))),
+                    )
+                    .child(bar_button("bar-prev", "prev", false).on_click(cx.listener(|this, _, _, cx| this.previous(cx)))),
             )
-            .child(icon_button("bar-prev", "prev", px(16.), false).on_click(cx.listener(|this, _, _, cx| this.previous(cx))))
             .child(
                 div()
                     .id("bar-play")
@@ -119,10 +125,15 @@ impl Root {
                     .child(icon(if playing { "pause" } else { "play" }, px(16.), gpui::black()))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_play(cx))),
             )
-            .child(icon_button("bar-next", "next", px(16.), false).on_click(cx.listener(|this, _, _, cx| this.next(false, cx))))
             .child(
-                toggle_with_dot("bar-repeat", repeat_icon, self.playback.repeat != Repeat::Off)
-                    .on_click(cx.listener(|this, _, _, cx| this.cycle_repeat(cx))),
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(bar_button("bar-next", "next", false).on_click(cx.listener(|this, _, _, cx| this.next(false, cx))))
+                    .child(
+                        toggle_with_dot("bar-repeat", repeat_icon, self.playback.repeat != Repeat::Off)
+                            .on_click(cx.listener(|this, _, _, cx| this.cycle_repeat(cx))),
+                    ),
             );
 
         let progress = div()
@@ -132,7 +143,7 @@ impl Root {
             .w_full()
             .text_xs()
             .text_color(theme::subdued())
-            .child(div().w(px(40.)).text_right().child(fmt_ms(shown_pos)))
+            .child(div().w(px(TIME_W)).flex_none().text_right().child(bar_time(shown_pos, track.is_some())))
             .child(slider(
                 "seek",
                 frac,
@@ -144,18 +155,19 @@ impl Root {
                     cx.notify();
                 }),
             ))
-            .child(div().w(px(40.)).child(fmt_ms(dur)));
+            .child(div().w(px(TIME_W)).flex_none().child(bar_time(dur, track.is_some())));
 
         // ---- right: panel toggles + volume
         let vol = self.playback.volume;
         let vol_icon = if vol <= 0.001 { "volume_mute" } else if vol < 0.5 { "volume_low" } else { "volume" };
+        let np_open = self.right_panel && !self.queue_view && !self.friends_view;
+        let queue_open = self.right_panel && self.queue_view && !self.friends_view;
         let right = div()
             .flex()
             .items_center()
             .justify_end()
-            .gap_2()
             .child(
-                icon_button("bar-np", "now_playing", px(16.), self.right_panel && !self.queue_view).on_click(cx.listener(|this, _, _, cx| {
+                toggle_with_dot("bar-np", "now_playing", np_open).on_click(cx.listener(|this, _, _, cx| {
                     this.right_panel = !(this.right_panel && !this.queue_view && !this.friends_view);
                     this.friends_view = false;
                     this.queue_view = false;
@@ -163,11 +175,11 @@ impl Root {
                 })),
             )
             .child(
-                icon_button("bar-lyrics", "lyrics", px(16.), self.lyrics_view)
+                toggle_with_dot("bar-lyrics", "lyrics", self.lyrics_view)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_lyrics(cx))),
             )
             .child(
-                icon_button("bar-queue", "queue", px(16.), self.right_panel && self.queue_view).on_click(cx.listener(|this, _, _, cx| {
+                toggle_with_dot("bar-queue", "queue", queue_open).on_click(cx.listener(|this, _, _, cx| {
                     this.right_panel = !(this.right_panel && this.queue_view && !this.friends_view);
                     this.friends_view = false;
                     this.queue_view = true;
@@ -175,14 +187,14 @@ impl Root {
                 })),
             )
             .child(
-                icon_button("bar-devices", "devices", px(16.), self.devices.other_active)
+                bar_button("bar-devices", "devices", self.devices.other_active)
                     .on_click(cx.listener(|this, ev: &gpui::ClickEvent, _, cx| {
                         this.toggle_popup(PopupKind::Devices, ev.position(), cx)
                     })),
             )
-            .child(icon_button("bar-vol", vol_icon, px(16.), false).on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx))))
+            .child(bar_button("bar-vol", vol_icon, false).on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx))))
             .child(
-                div().w(px(93.)).child(slider(
+                div().w(px(93.)).flex_none().child(slider(
                     "volume",
                     vol,
                     self.drag == Some(Drag::Volume),
@@ -195,34 +207,36 @@ impl Root {
                 )),
             )
             .child(
-                icon_button("bar-mini", "miniplayer", px(16.), false)
+                bar_button("bar-mini", "miniplayer", false)
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_mini(window, cx))),
             )
             .child(
-                icon_button("bar-full", "fullscreen", px(16.), false)
+                bar_button("bar-full", "fullscreen", false)
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_fullscreen(window, cx))),
             );
 
+        // Spotify's split: 30% | 40% (at most 722 px) | 30%, sides at least 180 px.
         div()
             .h(px(72.))
             .flex_none()
             .flex()
             .items_center()
+            .justify_between()
             .px_4()
-            .child(div().w(px(0.)).flex_grow().flex_basis(px(0.)).min_w_0().child(left))
+            .child(div().w(gpui::relative(0.3)).min_w(px(180.)).child(left))
             .child(
                 div()
-                    .w(px(0.))
-                    .flex_grow()
-                    .flex_basis(px(0.))
+                    .w(gpui::relative(0.4))
                     .max_w(px(722.))
                     .flex()
                     .flex_col()
                     .gap_2()
+                    // Nothing to play: Spotify greys the controls out.
+                    .when(track.is_none(), |d| d.opacity(0.4))
                     .child(controls)
                     .child(progress),
             )
-            .child(div().w(px(0.)).flex_grow().flex_basis(px(0.)).min_w_0().child(right))
+            .child(div().w(gpui::relative(0.3)).min_w(px(180.)).child(right))
     }
 
     pub fn render_now_playing_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -258,7 +272,28 @@ impl Root {
                         .p_4()
                         .rounded_lg()
                         .bg(theme::elevated())
-                        .child(div().font_weight(FontWeight::BOLD).text_base().child("Next in queue"))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(div().font_weight(FontWeight::BOLD).text_base().child("Next in queue"))
+                                .child(
+                                    div()
+                                        .id("np-open-queue")
+                                        .text_sm()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme::subdued())
+                                        .cursor_pointer()
+                                        .hover(|s| s.text_color(theme::text()).underline())
+                                        .child("Open queue")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.queue_view = true;
+                                            this.friends_view = false;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
                         .child(
                             div()
                                 .id("np-next")
@@ -306,7 +341,7 @@ impl Root {
                                     .child(div().truncate().text_base().text_color(theme::subdued()).child(t.artist_names())),
                             )
                             .child(
-                                icon_button("np-like", if liked { "check_circle" } else { "heart" }, px(20.), liked)
+                                icon_button("np-like", if liked { "check_circle" } else { "add_circle" }, px(20.), liked)
                                     .when(id.is_some(), |d| {
                                         let id = id.clone().unwrap();
                                         d.on_click(cx.listener(move |this, _, _, cx| this.toggle_like(id.clone(), cx)))
@@ -350,17 +385,35 @@ fn status_text(s: &str) -> AnyElement {
     div().text_xs().text_color(theme::subdued()).line_clamp(2).child(s.to_string()).into_any_element()
 }
 
+/// Player-bar times are 50 px wide (measured), right/left aligned around the bar.
+const TIME_W: f32 = 50.;
+
+/// A bar time, or Spotify's "-:--" placeholder when nothing is loaded.
+pub(super) fn bar_time(ms: u64, has_track: bool) -> String {
+    if has_track { fmt_ms(ms) } else { "-:--".into() }
+}
+
+/// A 32 px player-bar button around a 16 px glyph, as on Spotify.
+pub(super) fn bar_button(id: impl Into<gpui::ElementId>, name: &str, active: bool) -> gpui::Stateful<gpui::Div> {
+    icon_button(id, name, px(16.), active).size(px(32.))
+}
+
 /// Shuffle/repeat: green when active, with a dot underneath (Spotify style).
 pub(super) fn toggle_with_dot(id: &'static str, name: &str, active: bool) -> gpui::Stateful<gpui::Div> {
+    toggle_with_dot_sized(id, name, active, px(16.))
+}
+
+/// [`toggle_with_dot`] with a bigger glyph (Full screen, Miniplayer).
+pub(super) fn toggle_with_dot_sized(id: &'static str, name: &str, active: bool, glyph: gpui::Pixels) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .relative()
         .flex()
         .flex_col()
         .items_center()
-        .child(icon_button((id, 0usize), name, px(16.), active))
+        .child(icon_button((id, 0usize), name, glyph, active).size(glyph + px(16.)))
         .when(active, |d| {
-            d.child(div().absolute().bottom(px(0.)).size(px(4.)).rounded_full().bg(theme::green()))
+            d.child(div().absolute().bottom(px(1.)).size(px(4.)).rounded_full().bg(theme::green()))
         })
 }
 
@@ -389,7 +442,8 @@ pub(super) fn slider(
                 .w_full()
                 .h(px(4.))
                 .rounded_full()
-                .bg(gpui::rgb(0x4d4d4d))
+                // Spotify's track: 30% white.
+                .bg(gpui::rgba(0xffffff4d))
                 .child(
                     canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {})
                         .absolute()
@@ -421,4 +475,15 @@ pub(super) fn slider(
                 ),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bar_time_placeholder_without_track() {
+        assert_eq!(bar_time(61_000, true), "1:01");
+        assert_eq!(bar_time(0, false), "-:--");
+    }
 }

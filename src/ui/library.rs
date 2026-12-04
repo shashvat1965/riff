@@ -11,6 +11,8 @@ use super::{PopupKind, When, icon};
 use crate::app::{Load, Root, Route, Tile, TileKind};
 use crate::theme;
 
+/// 420 is the logged-out web default; signed in with the Now Playing panel
+/// open Spotify keeps the library narrow so the main view isn't squeezed.
 const EXPANDED_W: f32 = 300.;
 const RAIL_W: f32 = 72.;
 
@@ -234,11 +236,12 @@ impl Root {
                             .id("lib-plus-rail")
                             .size(px(32.))
                             .rounded_full()
+                            .bg(theme::elevated())
                             .flex()
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .hover(|s| s.bg(theme::elevated()))
+                            .hover(|s| s.bg(theme::highlight()))
                             .child(icon("plus", px(16.), theme::subdued()))
                             .on_click(cx.listener(|this, ev: &gpui::ClickEvent, _, cx| {
                                 this.toggle_popup(PopupKind::Library, ev.position(), cx)
@@ -261,15 +264,17 @@ impl Root {
                 .flex_none()
                 // Like Spotify: once a type is picked only it (and the x) shows.
                 .when(filter.is_some() && !active, |d| d.hidden())
+                .h(px(32.))
                 .px_3()
-                .py(px(6.))
+                .flex()
+                .items_center()
                 .rounded_full()
                 .cursor_pointer()
                 .text_sm()
                 .when_else(
                     active,
-                    |d| d.bg(theme::text()).text_color(gpui::black()),
-                    |d| d.bg(theme::tile()).hover(|s| s.bg(theme::tile_hover())),
+                    |d| d.bg(theme::text()).text_color(gpui::black()).hover(|s| s.bg(gpui::rgb(0xf0f0f0))),
+                    |d| d.bg(gpui::rgba(0xffffff12)).hover(|s| s.bg(theme::row_hover())),
                 )
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -391,25 +396,25 @@ impl Root {
             .flex_col()
             .overflow_hidden()
             .child(
+                // Measured: 16 px in, title 16 px bold white, "+ Create" pill 35 px tall.
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .px_4()
-                    .pt_3()
+                    .pl(px(20.))
+                    .pr_4()
+                    .pt_4()
                     .pb_2()
                     .child(
                         div()
                             .id("lib-collapse")
                             .flex()
                             .items_center()
-                            .gap_3()
+                            .gap_2()
                             .cursor_pointer()
-                            .text_color(theme::subdued())
-                            .hover(|s| s.text_color(theme::text()))
+                            .text_color(theme::text())
                             .font_weight(FontWeight::BOLD)
                             .text_base()
-                            .child(icon("library", px(24.), theme::subdued()))
                             .child("Your Library")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if this.lib.search_open {
@@ -423,14 +428,19 @@ impl Root {
                     .child(
                         div()
                             .id("lib-plus")
-                            .size(px(32.))
+                            .h(px(35.))
+                            .px_4()
                             .rounded_full()
+                            .bg(theme::elevated())
                             .flex()
                             .items_center()
-                            .justify_center()
+                            .gap_2()
                             .cursor_pointer()
-                            .hover(|s| s.bg(theme::elevated()))
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .hover(|s| s.bg(theme::highlight()))
                             .child(icon("plus", px(16.), theme::subdued()))
+                            .child("Create")
                             .on_click(cx.listener(|this, ev: &gpui::ClickEvent, _, cx| {
                                 this.toggle_popup(PopupKind::Library, ev.position(), cx)
                             })),
@@ -450,7 +460,8 @@ impl Root {
                                 .id("chip-clear")
                                 .size(px(32.))
                                 .rounded_full()
-                                .bg(theme::tile())
+                                .bg(gpui::rgba(0xffffff12))
+                                .hover(|s| s.bg(theme::row_hover()))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -516,7 +527,7 @@ impl Root {
         let mut menu = div()
             .id("lib-sort-menu")
             .absolute()
-            .top(px(148.))
+            .top(px(158.))
             .right(px(16.))
             .w(px(200.))
             .p_1()
@@ -593,6 +604,7 @@ impl Root {
     fn render_library_row(&mut self, ix: usize, tile: Tile, cx: &mut Context<Self>) -> AnyElement {
         let compact = self.lib.compact;
         let selected = *self.route() == tile.route;
+        let pinned = tile.kind == TileKind::Liked;
         let playing_ctx = self.playback.is_current_context(&tile.route);
         let is_playing = playing_ctx && self.playback.playing;
         let route = tile.route.clone();
@@ -666,10 +678,20 @@ impl Root {
                         )
                         .child(
                             div()
-                                .truncate()
-                                .text_sm()
-                                .text_color(theme::subdued())
-                                .child(tile.subtitle.clone()),
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .min_w_0()
+                                // Spotify pins Liked Songs by default and marks it with a green pin.
+                                .when(pinned, |d| d.child(icon("pin", px(12.), theme::green())))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_sm()
+                                        .text_color(theme::subdued())
+                                        .child(tile.subtitle.clone()),
+                                ),
                         ),
                 )
         };

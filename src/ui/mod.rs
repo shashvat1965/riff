@@ -170,7 +170,9 @@ impl Root {
                 .into_any_element(),
         };
 
+        // The desktop app's global nav: bare chevrons, grey, white on hover.
         let nav_arrow = |id: &'static str, name: &str, enabled: bool| {
+            let color = if enabled { theme::subdued() } else { theme::dim() };
             div()
                 .id(id)
                 .size(px(32.))
@@ -178,12 +180,19 @@ impl Root {
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(gpui::rgba(0x00000099))
-                .when_else(enabled, |d| d.cursor_pointer(), |d| d.opacity(0.4))
-                .child(icon(name, px(16.), theme::text()))
+                .text_color(color)
+                .when(enabled, |d| d.cursor_pointer().hover(|s| s.text_color(theme::text())))
+                .child(
+                    svg()
+                        .path(SharedString::from(format!("icons/{name}.svg")))
+                        .size(px(16.))
+                        .text_color(color)
+                        .when(enabled, |d| d.hover(|s| s.text_color(theme::text()))),
+                )
         };
 
         div()
+            .relative()
             .h(px(64.))
             .flex_none()
             .flex()
@@ -208,8 +217,14 @@ impl Root {
             .child(div().flex_1())
             .child(
                 div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
                     .flex()
                     .items_center()
+                    .justify_center()
                     .gap_2()
                     .child(
                         div()
@@ -281,9 +296,9 @@ impl Root {
                             })),
                     ),
             )
-            .child(div().flex_1())
             .child(
-                icon_button("friends", "friends", px(18.), self.right_panel && self.friends_view)
+                icon_button("friends", "friends", px(16.), self.right_panel && self.friends_view)
+                    .size(px(32.))
                     .on_click(cx.listener(|this, _, _, cx| {
                         let open = this.right_panel && this.friends_view;
                         this.right_panel = !open;
@@ -300,7 +315,6 @@ impl Root {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .mr_1()
                     .cursor_pointer()
                     .hover(|s| s.bg(theme::highlight()))
                     .child(avatar_el)
