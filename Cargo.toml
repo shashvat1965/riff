@@ -1,6 +1,6 @@
 [package]
 name = "riff"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 description = "A fast, native Spotify client for macOS, built with GPUI"
 license = "MIT"
@@ -34,6 +34,7 @@ unicode-segmentation = "1"
 env_logger = "0.11"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 souvlaki = "0.9.3"
+smallvec = "1"
 
 # Debug builds of gpui, symphonia and image decoding are several times
 # slower; optimise dependencies even in dev so the app feels native.

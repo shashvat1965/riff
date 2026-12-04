@@ -227,7 +227,7 @@ impl Root {
     fn render_category_tile(&mut self, ix: usize, cat: &Category, cx: &mut Context<Self>) -> AnyElement {
         let name = cat.name.clone();
         let q = cat.name.to_string();
-        let art = self.image(cat.image.as_deref(), cx).map(|image| {
+        let art = self.image(cat.image.as_deref(), 100., cx).map(|image| {
             div()
                 .absolute()
                 .right(px(-10.))

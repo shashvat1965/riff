@@ -4,70 +4,82 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use gpui::{Context, Hsla, Image, ImageFormat, Rgba};
+use gpui::{Context, Hsla, RenderImage, Rgba};
 
 use crate::api::Api;
 use crate::rt;
 
 enum Entry {
     Loading,
-    Ready(Arc<Image>, Hsla),
+    /// Image, plus the render generation and time it was last drawn.
+    Ready(Arc<RenderImage>, u64, std::time::Instant),
     Failed,
 }
 
 pub struct Images {
     api: Api,
+    /// Keyed by `"{cap}:{url}"`: one decode per on-screen size bucket.
     entries: HashMap<String, Entry>,
+    /// Dominant colour per URL, whatever size it was decoded at.
+    colors: HashMap<String, Hsla>,
     inflight: usize,
+    /// Bumped once per window render; see `sweep`.
+    generation: u64,
     done: usize,
 }
 
 impl Images {
     pub fn new(api: Api) -> Self {
-        Self { api, entries: HashMap::new(), inflight: 0, done: 0 }
+        Self { api, entries: HashMap::new(), colors: HashMap::new(), inflight: 0, done: 0, generation: 0 }
     }
 
     /// Returns the image if loaded; otherwise starts loading and returns None.
-    pub fn get(&mut self, url: &str, cx: &mut Context<Self>) -> Option<Arc<Image>> {
-        match self.entries.get(url) {
-            Some(Entry::Ready(img, _)) => return Some(img.clone()),
+    /// The image at `url`, decoded at about twice `size_pt` (Retina) so a
+    /// 40 pt track row never holds a 640 px cover in memory. Only the decoded
+    /// pixels are kept; the compressed bytes live on disk.
+    pub fn get(&mut self, url: &str, size_pt: f32, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+        let cap = size_bucket(size_pt);
+        let key = format!("{cap}:{url}");
+        let generation = self.generation;
+        match self.entries.get_mut(&key) {
+            Some(Entry::Ready(img, used, at)) => {
+                *used = generation;
+                *at = std::time::Instant::now();
+                return Some(img.clone());
+            }
             Some(_) => return None,
             None => {}
         }
-        self.entries.insert(url.to_string(), Entry::Loading);
+        self.entries.insert(key.clone(), Entry::Loading);
         self.inflight += 1;
         let api = self.api.clone();
-        let key = url.to_string();
+        let url_owned = url.to_string();
         let fetch = rt::run(async move {
-            let bytes = match disk_read(&key).await {
+            let bytes = match disk_read(&url_owned).await {
                 Some(b) => {
                     crate::mark("first image from disk cache");
                     b
                 }
                 None => {
-                    // Cap concurrent downloads so cover art doesn't starve API calls.
                     let _permit = download_slots().acquire().await?;
-                    let b = api.image_bytes(&key).await?;
-                    disk_write(&key, &b);
+                    let b = api.image_bytes(&url_owned).await?;
+                    disk_write(&url_owned, &b);
                     b
                 }
             };
-            // Color extraction decodes the image: keep it off the UI thread.
-            let color = tokio::task::spawn_blocking(move || {
-                let c = average_color(&bytes);
-                (bytes, c)
-            })
-            .await?;
-            anyhow::Ok((color.0, color.1))
+            // A few decodes at a time: each full-size cover briefly needs a
+            // couple of MB, and ninety at once spiked memory past 250 MB.
+            let _slot = decode_slots().acquire().await?;
+            tokio::task::spawn_blocking(move || decode(&bytes, cap)).await?
         });
-        let key = url.to_string();
+        let url = url.to_string();
         cx.spawn(async move |this, cx| {
             let result = fetch.await;
             this.update(cx, |this, cx| {
                 let entry = match result {
-                    Ok((bytes, color)) => {
-                        let format = sniff(&bytes);
-                        Entry::Ready(Arc::new(Image::from_bytes(format, bytes)), color)
+                    Ok((image, color)) => {
+                        this.colors.insert(url, color);
+                        Entry::Ready(Arc::new(image), this.generation, std::time::Instant::now())
                     }
                     Err(err) => {
                         log::debug!("image {key}: {err:#}");
@@ -89,12 +101,40 @@ impl Images {
         None
     }
 
-    pub fn color(&self, url: &str) -> Option<Hsla> {
-        match self.entries.get(url) {
-            Some(Entry::Ready(_, c)) => Some(*c),
-            _ => None,
+    /// Call once per window render. Every few hundred renders, forget images
+    /// not drawn for 300 renders *and* a minute (idle time doesn't count, so
+    /// a window left alone never reloads its covers) and return them so the
+    /// window can free their GPU textures.
+    pub fn sweep(&mut self) -> Vec<Arc<RenderImage>> {
+        self.generation += 1;
+        if self.generation % 200 != 0 {
+            return Vec::new();
         }
+        let generation = self.generation;
+        let mut out = Vec::new();
+        self.entries.retain(|_, e| match e {
+            Entry::Ready(img, used, at)
+                if generation - *used > 300 && at.elapsed() > std::time::Duration::from_secs(60) =>
+            {
+                out.push(img.clone());
+                false
+            }
+            _ => true,
+        });
+        if !out.is_empty() {
+            log::debug!("images: freed {} unused, {} kept", out.len(), self.entries.len());
+        }
+        out
     }
+
+    pub fn color(&self, url: &str) -> Option<Hsla> {
+        self.colors.get(url).copied()
+    }
+}
+
+fn decode_slots() -> &'static tokio::sync::Semaphore {
+    static S: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    S.get_or_init(|| tokio::sync::Semaphore::new(2))
 }
 
 fn download_slots() -> &'static tokio::sync::Semaphore {
@@ -128,21 +168,33 @@ fn disk_write(url: &str, bytes: &[u8]) {
     }
 }
 
-fn sniff(bytes: &[u8]) -> ImageFormat {
-    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
-        ImageFormat::Png
-    } else if bytes.len() > 12 && &bytes[8..12] == b"WEBP" {
-        ImageFormat::Webp
-    } else {
-        ImageFormat::Jpeg
+/// Pixel cap (longest side) for an image shown `size_pt` points wide.
+fn size_bucket(size_pt: f32) -> u32 {
+    match (size_pt * 2.0).ceil() as u32 {
+        0..=128 => 128,
+        129..=384 => 384,
+        385..=640 => 640,
+        _ => 1600,
     }
+}
+
+/// Decode, shrink to `cap` px on the longest side, and convert to the BGRA
+/// frame gpui uploads; also returns the tint colour for page headers.
+fn decode(bytes: &[u8], cap: u32) -> anyhow::Result<(RenderImage, Hsla)> {
+    let img = image::load_from_memory(bytes)?;
+    let img = if img.width().max(img.height()) > cap { img.resize(cap, cap, image::imageops::FilterType::Triangle) } else { img };
+    let color = average_color(&img);
+    let mut data = img.into_rgba8();
+    for p in data.chunks_exact_mut(4) {
+        p.swap(0, 2);
+    }
+    Ok((RenderImage::new(smallvec::smallvec![image::Frame::new(data)]), color))
 }
 
 /// Average color of a downscaled image, pushed toward a saturated, mid-dark
 /// tone so white text stays readable on top of it.
-fn average_color(bytes: &[u8]) -> Hsla {
+fn average_color(img: &image::DynamicImage) -> Hsla {
     let fallback = Hsla { h: 0.0, s: 0.0, l: 0.33, a: 1.0 };
-    let Ok(img) = image::load_from_memory(bytes) else { return fallback };
     let small = img.thumbnail(24, 24).to_rgb8();
     let (mut r, mut g, mut b, mut n) = (0u64, 0u64, 0u64, 0u64);
     for p in small.pixels() {

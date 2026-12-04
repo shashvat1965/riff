@@ -190,3 +190,26 @@ pub fn send_mouse(t: InputTarget, kind: MouseKind, x: f64, y: f64, click_count: 
     }
     Ok(())
 }
+
+/// gpui keeps three full-window Metal drawables (~25 MB each on a large
+/// Retina window). A music app never needs triple buffering: two halve that.
+pub fn trim_drawables(window: &Window) -> Result<()> {
+    let handle = HasWindowHandle::window_handle(window).map_err(|e| anyhow!("{e:?}"))?;
+    let RawWindowHandle::AppKit(h) = handle.as_raw() else {
+        return Err(anyhow!("not an AppKit window"));
+    };
+    let view = h.ns_view.as_ptr() as *mut Object;
+    unsafe {
+        let layer: *mut Object = msg_send![view, layer];
+        if layer.is_null() {
+            return Err(anyhow!("view has no layer"));
+        }
+        let sel = sel!(setMaximumDrawableCount:);
+        let ok: bool = msg_send![layer, respondsToSelector: sel];
+        if !ok {
+            return Err(anyhow!("layer is not a CAMetalLayer"));
+        }
+        let _: () = msg_send![layer, setMaximumDrawableCount: 2usize];
+    }
+    Ok(())
+}

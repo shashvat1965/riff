@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{AppContext as _, 
-    App, Bounds, Context, Entity, FocusHandle, Image, ListAlignment, ListState, Pixels,
+    App, Bounds, Context, Entity, FocusHandle, ListAlignment, ListState, Pixels,
     ScrollHandle, SharedString, Task, Window, px,
 };
 use librespot_playback::player::PlayerEvent;
@@ -53,6 +53,7 @@ impl Route {
     }
 }
 
+#[derive(Clone)]
 pub enum Load<T> {
     Loading,
     Ready(T),
@@ -391,6 +392,14 @@ pub struct Root {
     pub right_panel: bool,
     /// Right panel shows the Queue instead of Now playing.
     pub queue_view: bool,
+    /// Right panel shows Friend activity (wins over `queue_view`).
+    pub friends_view: bool,
+    pub social: std::sync::Arc<crate::social::Social>,
+    pub friends: Option<Load<Vec<crate::social::Friend>>>,
+    pub friends_at: Option<Instant>,
+    pub friends_loading: bool,
+    /// Credits + artist bio per track id; `None` while loading.
+    pub np_info: HashMap<String, Option<crate::ui::social::NpInfo>>,
     pub menu: Option<crate::ui::menu::ContextMenu>,
     /// Open popover (devices, page "...", library "+", avatar).
     pub popup: Option<crate::ui::popup::Popup>,
@@ -459,6 +468,12 @@ impl Root {
             settings: crate::ui::settings::SettingsUi::new(cx),
             engine_task: None,
             right_panel: true,
+            friends_view: false,
+            social: std::sync::Arc::new(crate::social::Social::new(reqwest::Client::new())),
+            friends: None,
+            friends_at: None,
+            friends_loading: false,
+            np_info: HashMap::new(),
             drag: None,
             seek_preview: None,
             seek_bounds: Rc::new(Cell::new(Bounds::default())),
@@ -936,6 +951,17 @@ impl Root {
             snap.top_tracks.clone(),
             &snap.made_for_you,
         ));
+        // Spotify's mixes also sit in Your Library (after your own
+        // playlists), as in Spotify's app; Home keeps them in their own row.
+        let mut tiles = tiles;
+        let at = 1 + snap.playlists.len();
+        let mixes: Vec<Tile> = snap
+            .made_for_you
+            .iter()
+            .map(Tile::playlist)
+            .filter(|m| !tiles.iter().any(|t| t.route == m.route))
+            .collect();
+        tiles.splice(at..at, mixes);
         self.library = Load::Ready(tiles);
     }
 
@@ -1655,9 +1681,10 @@ impl Root {
         track.id.as_ref().is_some_and(|id| self.liked_ids.contains(id))
     }
 
-    pub fn image(&mut self, url: Option<&str>, cx: &mut Context<Self>) -> Option<Arc<Image>> {
+    /// `size_pt`: the largest size it is drawn at, so it is decoded no bigger.
+    pub fn image(&mut self, url: Option<&str>, size_pt: f32, cx: &mut Context<Self>) -> Option<Arc<gpui::RenderImage>> {
         let url = url?;
-        self.images.update(cx, |images, cx| images.get(url, cx))
+        self.images.update(cx, |images, cx| images.get(url, size_pt, cx))
     }
 
     pub fn image_color(&self, url: Option<&str>, cx: &App) -> Option<gpui::Hsla> {

@@ -1084,7 +1084,7 @@ impl Root {
         };
         let image = pick_image(&artist.images, 640);
         let color = header_color(self.image_color(image.as_deref(), cx));
-        let banner_image = self.image(image.as_deref(), cx);
+        let banner_image = self.image(image.as_deref(), self.main_w, cx);
         let route = Route::Artist(id.to_string());
         let playing = self.playback.is_current_context(&route) && self.playback.playing;
         let followers = artist.followers.as_ref().and_then(|f| f.total).unwrap_or(0);

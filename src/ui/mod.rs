@@ -8,6 +8,7 @@ mod pages;
 mod player;
 mod queue;
 mod skeleton;
+pub mod social;
 mod search;
 pub mod settings;
 pub mod text_input;
@@ -19,7 +20,7 @@ pub use search::SearchUi;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, Context, Div, ElementId, FontWeight, Image, InteractiveElement, IntoElement,
+    AnyElement, Context, Div, ElementId, FontWeight, InteractiveElement, IntoElement,
     Focusable, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels,
     Render, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage, Svg, Window,
     div, img, linear_color_stop, linear_gradient, px, svg,
@@ -118,7 +119,7 @@ impl Root {
         round: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        match self.image(url, cx) {
+        match self.image(url, f32::from(size), cx) {
             Some(image) => cover_img(image, size, radius, round).into_any_element(),
             None => placeholder_cover(size, radius, round, if round { "user" } else { "music" })
                 .into_any_element(),
@@ -149,7 +150,7 @@ impl Root {
             .map(|c| c.to_uppercase().to_string())
             .unwrap_or_default()
             .into();
-        let avatar_el = match self.image(avatar.as_deref(), cx) {
+        let avatar_el = match self.image(avatar.as_deref(), 32., cx) {
             Some(image) => cover_img(image, px(32.), px(16.), true).into_any_element(),
             None => div()
                 .size(px(32.))
@@ -277,6 +278,15 @@ impl Root {
             )
             .child(div().flex_1())
             .child(
+                icon_button("friends", "friends", px(18.), self.right_panel && self.friends_view)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let open = this.right_panel && this.friends_view;
+                        this.right_panel = !open;
+                        this.friends_view = !open;
+                        cx.notify();
+                    })),
+            )
+            .child(
                 div()
                     .id("avatar")
                     .size(px(48.))
@@ -360,7 +370,7 @@ pub fn fraction(bounds: gpui::Bounds<Pixels>, x: Pixels) -> f32 {
     ((x - bounds.origin.x) / w).clamp(0., 1.)
 }
 
-pub fn cover_img(image: Arc<Image>, size: Pixels, radius: Pixels, round: bool) -> Div {
+pub fn cover_img(image: Arc<gpui::RenderImage>, size: Pixels, radius: Pixels, round: bool) -> Div {
     // Fixed clip box: a bare img lays out at its intrinsic aspect, so wide or portrait
     // art (playlist photos, artist portraits) spilled out of its square.
     let i = img(image).size(size).flex_none().object_fit(ObjectFit::Cover);
@@ -377,6 +387,12 @@ pub fn rgb_hex(hex: u32) -> gpui::Rgba {
 
 /// `.when` / `.when_else` without pulling in gpui's FluentBuilder at every call site.
 pub trait When: Sized {
+    fn when_some<T>(self, v: Option<T>, f: impl FnOnce(Self, T) -> Self) -> Self {
+        match v {
+            Some(v) => f(self, v),
+            None => self,
+        }
+    }
     fn when(self, cond: bool, f: impl FnOnce(Self) -> Self) -> Self {
         if cond { f(self) } else { self }
     }
@@ -391,6 +407,9 @@ impl Render for Root {
         crate::mark("first render");
         crate::RENDERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _render_timer = crate::RenderTimer::start();
+        for image in self.images.update(cx, |images, _| images.sweep()) {
+            window.drop_image(image).ok();
+        }
         if let Some((url, step)) = self.login_prompt.clone() {
             return self.render_login(url, step).into_any_element();
         }
@@ -398,7 +417,9 @@ impl Render for Root {
         let library = self.render_library(cx).into_any_element();
         let main = self.render_main(window, cx);
         let right = self.right_panel.then(|| {
-            if self.queue_view {
+            if self.friends_view {
+                self.render_friends_panel(cx).into_any_element()
+            } else if self.queue_view {
                 self.render_queue_panel(cx).into_any_element()
             } else {
                 self.render_now_playing_panel(cx).into_any_element()

@@ -156,14 +156,16 @@ impl Root {
             .gap_2()
             .child(
                 icon_button("bar-np", "now_playing", px(16.), self.right_panel && !self.queue_view).on_click(cx.listener(|this, _, _, cx| {
-                    this.right_panel = !(this.right_panel && !this.queue_view);
+                    this.right_panel = !(this.right_panel && !this.queue_view && !this.friends_view);
+                    this.friends_view = false;
                     this.queue_view = false;
                     cx.notify();
                 })),
             )
             .child(
                 icon_button("bar-queue", "queue", px(16.), self.right_panel && self.queue_view).on_click(cx.listener(|this, _, _, cx| {
-                    this.right_panel = !(this.right_panel && this.queue_view);
+                    this.right_panel = !(this.right_panel && this.queue_view && !this.friends_view);
+                    this.friends_view = false;
                     this.queue_view = true;
                     cx.notify();
                 })),
@@ -232,6 +234,7 @@ impl Root {
                 .into_any_element(),
             Some(t) => {
                 let cover = self.cover(t.image(640).as_deref(), px(288.), px(8.), false, cx);
+                let extras = self.render_np_extras(t, cx);
                 let liked = self.is_liked(t);
                 let id = t.id.clone();
                 let next_el = next.map(|n| {
@@ -298,6 +301,7 @@ impl Root {
                                     }),
                             ),
                     )
+                    .children(extras)
                     .children(next_el)
                     .into_any_element()
             }

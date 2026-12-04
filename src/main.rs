@@ -10,6 +10,7 @@ mod persist;
 mod rt;
 mod settings;
 mod shot;
+mod social;
 mod soloist;
 mod theme;
 mod ui;
@@ -38,7 +39,7 @@ icons!(
     "check", "check_circle", "chevron_left", "chevron_right", "clock", "close", "device_computer",
     "device_phone", "device_speaker", "devices", "dots",
     "equalizer", "heart", "heart_filled", "home", "home_filled", "library", "list", "music",
-    "next", "now_playing", "pause", "play", "plus", "prev", "queue", "repeat", "repeat_one",
+    "friends", "next", "now_playing", "pause", "play", "plus", "prev", "queue", "repeat", "repeat_one",
     "search", "shuffle", "user", "verified", "volume", "volume_low", "volume_mute",
 );
 
@@ -179,6 +180,9 @@ fn main() {
                     if let Err(e) = shot::park_offscreen(window) {
                         log::error!("shot: park: {e:#}");
                     }
+                }
+                if let Err(e) = shot::trim_drawables(window) {
+                    log::warn!("trim drawables: {e:#}");
                 }
                 mark("window created");
                 let root = cx.new(|cx| app::Root::new(window, cx));
