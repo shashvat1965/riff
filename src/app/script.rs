@@ -105,6 +105,22 @@ pub async fn run(this: WeakEntity<Root>, cx: &mut AsyncWindowContext, script: Pa
                 }
                 mouse(cx, MouseKind::LeftUp, p2, 1).await;
             }
+            "scroll" if a.len() >= 3 => {
+                let (Some(p), Ok(dy)) = (pt(a[0], a[1]), a[2].parse::<f32>()) else { continue };
+                mouse(cx, MouseKind::Move, p, 0).await;
+                let _ = cx.update(|window, cx| {
+                    window.dispatch_event(
+                        gpui::PlatformInput::ScrollWheel(gpui::ScrollWheelEvent {
+                            position: p,
+                            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(dy))),
+                            modifiers: Default::default(),
+                            touch_phase: gpui::TouchPhase::Moved,
+                        }),
+                        cx,
+                    );
+                });
+                cx.background_executor().timer(Duration::from_millis(120)).await;
+            }
             "key" if !a.is_empty() => match Keystroke::parse(a[0]) {
                 Ok(ks) => {
                     let _ = cx.update(|window, cx| window.dispatch_keystroke(ks, cx));

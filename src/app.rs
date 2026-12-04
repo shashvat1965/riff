@@ -254,6 +254,7 @@ pub enum DiscoFilter {
     Popular,
     Albums,
     Singles,
+    Compilations,
 }
 
 /// Per-artist-page UI state: scroll position, "Popular" expansion, filter chip.
@@ -2294,7 +2295,7 @@ pub fn fmt_date(iso: &str) -> String {
     }
 }
 
-fn strip_html(s: &str) -> String {
+pub(crate) fn strip_html(s: &str) -> String {
     let mut out = String::new();
     let mut in_tag = false;
     for c in s.chars() {

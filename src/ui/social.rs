@@ -31,7 +31,7 @@ fn artist_id_of(uri: &str) -> Option<String> {
     uri.strip_prefix("spotify:artist:").map(str::to_string)
 }
 
-fn route_for(uri: &str) -> Option<Route> {
+pub(super) fn route_for(uri: &str) -> Option<Route> {
     let mut it = uri.split(':');
     let (_, kind, id) = (it.next()?, it.next()?, it.next()?);
     match kind {

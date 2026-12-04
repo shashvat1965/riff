@@ -170,15 +170,16 @@ fn chip(id: impl Into<gpui::ElementId>, label: &str, active: bool) -> Stateful<D
     div()
         .id(id)
         .px_3()
-        .py(px(6.))
         .rounded_full()
         .cursor_pointer()
+        .h(px(32.))
+        .flex()
+        .items_center()
         .text_sm()
-        .font_weight(FontWeight::MEDIUM)
         .when_else(
             active,
             |d| d.bg(theme::text()).text_color(gpui::black()),
-            |d| d.bg(theme::tile()).hover(|s| s.bg(theme::tile_hover())),
+            |d| d.bg(with_alpha(gpui::white(), 0.1)).hover(|s| s.bg(with_alpha(gpui::white(), 0.16))),
         )
         .child(label.to_string())
 }
@@ -552,7 +553,7 @@ impl Root {
                     .flex_col()
                     .gap_1()
                     .when(artist, |d| d.text_center())
-                    .child(div().w(px(width - 24.)).truncate().text_base().font_weight(FontWeight::BOLD).child(tile.title.clone()))
+                    .child(div().w(px(width - 24.)).truncate().text_base().child(tile.title.clone()))
                     .child(
                         div()
                             .text_sm()
@@ -1332,20 +1333,28 @@ impl Root {
             (Some(p), DiscoFilter::Popular) => p.clone(),
             _ => albums.clone(),
         };
+        let newest = albums.iter().filter_map(|a| a.release_date.clone()).max();
         let tiles: Vec<Tile> = disco_source
             .iter()
             .filter(|a| match filter {
                 DiscoFilter::Popular => true,
                 DiscoFilter::Albums => kind_of(a) == "album",
                 DiscoFilter::Singles => kind_of(a) == "single",
+                DiscoFilter::Compilations => kind_of(a) == "compilation",
             })
-            .map(Tile::album)
+            .enumerate()
+            .map(|(i, a)| {
+                let latest = filter == DiscoFilter::Popular && i == 0 && a.release_date.is_some() && a.release_date == newest;
+                disco_tile(a, latest)
+            })
             .collect();
+        let has_compilations = albums.iter().any(|a| kind_of(a) == "compilation");
         let chips = div().flex().gap_2().children([
             (DiscoFilter::Popular, "Popular releases", "disco-chip-popular"),
             (DiscoFilter::Albums, "Albums", "disco-chip-albums"),
             (DiscoFilter::Singles, "Singles and EPs", "disco-chip-singles"),
-        ].map(|(f, label, cid)| {
+            (DiscoFilter::Compilations, "Compilations", "disco-chip-compilations"),
+        ].into_iter().filter(|(f, ..)| *f != DiscoFilter::Compilations || has_compilations).map(|(f, label, cid)| {
             let aid = id.to_string();
             chip(cid, label, filter == f).on_click(cx.listener(move |this, _, _, cx| {
                 this.artist_ui.entry(aid.clone()).or_default().filter = f;
@@ -1364,8 +1373,20 @@ impl Root {
             self.render_card_row(60, "Fans also like", &tiles, show_all, cx)
         });
 
-        let on_tour = info.as_ref().filter(|i| !i.concerts.is_empty()).map(|i| render_on_tour(&i.concerts));
+        let on_tour = info.as_ref().filter(|i| !i.concerts.is_empty()).map(|i| render_on_tour(id, i));
         let about = info.clone().map(|i| self.render_artist_about(&artist, &i, cx));
+        let pick = info.as_ref().and_then(|i| i.pick.clone()).map(|p| self.render_artist_pick(&p, image.as_deref(), cx));
+        let mut shelf = |this: &mut Self, ix: usize, title: String, tiles: Vec<Tile>| {
+            (!tiles.is_empty()).then(|| this.render_card_row(ix, &title, &tiles, None, cx))
+        };
+        let featuring = info.as_ref().map(|i| i.featuring.iter().map(Tile::mix).collect()).unwrap_or_default();
+        let featuring = shelf(self, 61, format!("Featuring {}", artist.name), featuring);
+        let discovered = info.as_ref().map(|i| i.discovered_on.iter().map(Tile::mix).collect()).unwrap_or_default();
+        let discovered = shelf(self, 62, "Discovered on".into(), discovered);
+        let own_lists = info.as_ref().map(|i| i.playlists.iter().map(Tile::mix).collect()).unwrap_or_default();
+        let own_lists = shelf(self, 63, "Artist Playlists".into(), own_lists);
+        let appears = info.as_ref().map(|i| i.appears_on.iter().map(|a| disco_tile(a, false)).collect()).unwrap_or_default();
+        let appears = shelf(self, 64, "Appears On".into(), appears);
 
         let play_route = route.clone();
         let content = div()
@@ -1429,10 +1450,15 @@ impl Root {
                     .px_6()
                     .pt_8()
                     .pb_10()
-                    .children(on_tour)
+                    .children(pick)
                     .children(discography)
+                    .children(featuring)
+                    .children(on_tour)
+                    .children(about)
+                    .children(discovered)
+                    .children(own_lists)
                     .children(fans)
-                    .children(about),
+                    .children(appears),
             );
 
         let mut page = div().relative().size_full().child(content);
@@ -1554,101 +1580,205 @@ impl Root {
     }
 }
 
-/// "On tour": the next few concerts, date block on the left like Spotify's app.
-fn render_on_tour(concerts: &[crate::pathfinder::Concert]) -> AnyElement {
-    const MONTHS: [&str; 12] = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
-    let mut list = div().flex().flex_col().gap_1();
-    for c in concerts.iter().take(5) {
+/// A discography card: "2020 • Album", or "Latest Release • Single".
+fn disco_tile(a: &crate::api::Album, latest: bool) -> Tile {
+    let kind = match a.album_type.as_deref().unwrap_or("album") {
+        "single" if a.total_tracks.unwrap_or(1) > 3 => "EP",
+        "single" => "Single",
+        "compilation" => "Compilation",
+        _ => "Album",
+    };
+    let year = a.release_date.as_deref().map(|d| d.get(..4).unwrap_or(d)).unwrap_or("");
+    let when = if latest { "Latest Release" } else { year };
+    Tile { subtitle: format!("{when} • {kind}").trim_start_matches(" • ").to_string().into(), ..Tile::album(a) }
+}
+
+/// Day of the week for a civil date (0 = Sunday).
+fn weekday(y: i32, m: u32, d: u32) -> usize {
+    let t = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let y = if m < 3 { y - 1 } else { y };
+    ((y + y / 4 - y / 100 + y / 400 + t[(m as usize - 1) % 12] + d as i32).rem_euclid(7)) as usize
+}
+
+/// "Sat 7:30 PM": the concert's local start, as Spotify prints it.
+fn concert_when(date: &str, time: &str) -> String {
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let mut p = date.split('-').map(|x| x.parse::<i32>().unwrap_or(0));
+    let (y, m, d) = (p.next().unwrap_or(0), p.next().unwrap_or(0), p.next().unwrap_or(0));
+    if !(1..=12).contains(&m) || d < 1 {
+        return String::new();
+    }
+    let day = DAYS[weekday(y, m as u32, d as u32)];
+    let Some((h, min)) = time.split_once(':').and_then(|(h, mm)| Some((h.parse::<u32>().ok()?, mm))) else {
+        return day.to_string();
+    };
+    let (h12, ampm) = match h { 0 => (12, "AM"), 1..=11 => (h, "AM"), 12 => (12, "PM"), _ => (h - 12, "PM") };
+    format!("{day} {h12}:{min} {ampm}")
+}
+
+/// "On Tour": up to nine concerts in a three-column grid, a 64px date block
+/// on each, and Spotify's "View all upcoming concerts (N)" link.
+fn render_on_tour(artist_id: &str, info: &crate::pathfinder::ArtistOverview) -> AnyElement {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let mut grid = div().grid().grid_cols(3).gap_x(px(16.)).gap_y(px(24.));
+    for c in info.concerts.iter().take(9) {
         let mut parts = c.date.split('-');
         let (_y, m, d) = (parts.next(), parts.next(), parts.next());
         let month = m.and_then(|m| m.parse::<usize>().ok()).and_then(|m| MONTHS.get(m.wrapping_sub(1))).copied().unwrap_or("");
         let day = d.and_then(|d| d.parse::<u32>().ok()).map(|d| d.to_string()).unwrap_or_default();
-        let place = if c.venue.is_empty() { c.city.clone() } else { format!("{} • {}", c.venue, c.city) };
-        list = list.child(
+        let when = concert_when(&c.date, &c.time);
+        let line = [when, c.venue.clone()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" • ");
+        grid = grid.child(
             div()
                 .flex()
-                .items_center()
                 .gap_4()
-                .p_2()
-                .rounded_md()
+                .min_w_0()
                 .child(
                     div()
-                        .w(px(56.))
-                        .h(px(56.))
+                        .size(px(64.))
                         .flex_none()
-                        .rounded_md()
-                        .bg(theme::tile())
+                        .rounded(px(4.))
+                        .bg(with_alpha(gpui::white(), 0.1))
+                        .px(px(8.))
+                        .pt(px(5.))
                         .flex()
                         .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(theme::subdued()).child(month))
-                        .child(div().text_xl().font_weight(FontWeight::BOLD).child(day)),
+                        .child(div().text_sm().font_weight(FontWeight::BOLD).child(month))
+                        .child(div().text_2xl().line_height(px(30.)).font_weight(FontWeight::BOLD).child(day)),
                 )
                 .child(
                     div()
                         .flex()
                         .flex_col()
                         .min_w_0()
-                        .child(div().truncate().text_base().font_weight(FontWeight::MEDIUM).child(if c.festival {
+                        .child(div().truncate().text_base().font_weight(FontWeight::BOLD).child(c.city.clone()))
+                        .child(div().truncate().text_sm().text_color(theme::subdued()).child(if c.festival {
                             format!("{} (festival)", c.title)
                         } else {
                             c.title.clone()
                         }))
-                        .child(div().truncate().text_sm().text_color(theme::subdued()).child(place)),
+                        .child(div().truncate().text_sm().text_color(theme::subdued()).child(line)),
                 ),
         );
     }
+    let url = format!("https://open.spotify.com/artist/{artist_id}/concerts");
     div()
         .flex()
         .flex_col()
-        .gap_3()
-        .child(div().text_2xl().font_weight(FontWeight::BOLD).child("On tour"))
-        .child(list)
+        .gap_4()
+        .child(
+            div()
+                .flex()
+                .items_end()
+                .justify_between()
+                .child(div().text_2xl().font_weight(FontWeight::BOLD).child("On Tour"))
+                .child(
+                    div()
+                        .id("all-concerts")
+                        .cursor_pointer()
+                        .text_sm()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme::subdued())
+                        .hover(|s| s.text_color(theme::text()).underline())
+                        .child(format!("View all upcoming concerts ({})", info.concert_count.max(info.concerts.len())))
+                        .on_click(move |_, _, _| { open::that_in_background(url.as_str()); }),
+                ),
+        )
+        .child(grid)
         .into_any_element()
 }
 
 impl Root {
-    /// "About": photo, bio, monthly listeners, followers and top cities.
+    /// "Artist pick": the pinned item on its background photo, the artist's
+    /// comment in a white pill, and the item's cover, title and type.
+    fn render_artist_pick(&mut self, pick: &crate::pathfinder::ArtistPick, avatar: Option<&str>, cx: &mut Context<Self>) -> AnyElement {
+        let bg = self.image(pick.background.as_deref().or(pick.thumbnail.as_deref()), 343., cx);
+        let thumb = self.image(pick.thumbnail.as_deref().or(pick.background.as_deref()), 76., cx);
+        let face = self.image(avatar, 24., cx);
+        let route = super::social::route_for(&pick.uri);
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(div().text_2xl().font_weight(FontWeight::BOLD).child("Artist pick"))
+            .child(
+                div()
+                    .id("artist-pick")
+                    .relative()
+                    .w(px(343.))
+                    .h(px(250.))
+                    .rounded(px(8.))
+                    .overflow_hidden()
+                    .bg(theme::tile())
+                    .cursor_pointer()
+                    .when_some(bg, |d, image| d.child(img(image).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Cover)))
+                    .child(div().absolute().top_0().left_0().size_full().bg(linear_gradient(
+                        180.,
+                        linear_color_stop(with_alpha(gpui::black(), 0.), 0.3),
+                        linear_color_stop(with_alpha(gpui::black(), 0.7), 1.),
+                    )))
+                    .when(!pick.comment.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(15.))
+                                .left(px(15.))
+                                .max_w(px(313.))
+                                .h(px(28.))
+                                .pl(px(2.))
+                                .pr(px(8.))
+                                .rounded(px(100.))
+                                .bg(gpui::white())
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(match face {
+                                    Some(image) => img(image).size(px(24.)).rounded_full().flex_none().into_any_element(),
+                                    None => div().size(px(24.)).rounded_full().bg(theme::tile()).into_any_element(),
+                                })
+                                .child(div().truncate().text_sm().text_color(gpui::black()).child(pick.comment.clone())),
+                        )
+                    })
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(16.))
+                            .top(px(158.))
+                            .right(px(16.))
+                            .flex()
+                            .gap(px(20.))
+                            .child(match thumb {
+                                Some(image) => img(image).size(px(76.)).rounded(px(4.)).flex_none().object_fit(ObjectFit::Cover).into_any_element(),
+                                None => div().size(px(76.)).rounded(px(4.)).bg(theme::tile()).into_any_element(),
+                            })
+                            .child(
+                                div()
+                                    .pt(px(7.))
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .child(div().text_base().line_height(px(22.)).font_weight(FontWeight::BOLD).line_clamp(2).child(pick.title.clone()))
+                                    .child(div().text_sm().text_color(theme::subdued()).child(pick.subtitle.clone())),
+                            ),
+                    )
+                    .when_some(route, |d, route| d.on_click(cx.listener(move |this, _, window, cx| this.navigate(route.clone(), window, cx)))),
+            )
+            .into_any_element()
+    }
+
+    /// "About": the artist's gallery photo filling a 516pt card, darkened
+    /// toward the bottom, with monthly listeners and three lines of bio.
     fn render_artist_about(
         &mut self,
         artist: &crate::api::Artist,
         info: &crate::pathfinder::ArtistOverview,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let photo = pick_image(&artist.images, 640);
-        let picture = self.image(photo.as_deref(), 640., cx).map(|image| {
-            img(image).w_full().h(px(320.)).object_fit(ObjectFit::Cover)
-        });
-        let followers = artist.followers.as_ref().and_then(|f| f.total).unwrap_or(0) as u64;
-        let mut stats = div().flex().flex_col().gap_4().flex_none().w(px(220.));
-        if followers > 0 {
-            stats = stats.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(div().text_2xl().font_weight(FontWeight::BOLD).child(fmt_count(followers)))
-                    .child(div().text_sm().text_color(theme::subdued()).child("Followers")),
-            );
-        }
-        if info.monthly_listeners > 0 {
-            stats = stats.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(div().text_2xl().font_weight(FontWeight::BOLD).child(fmt_count(info.monthly_listeners)))
-                    .child(div().text_sm().text_color(theme::subdued()).child("Monthly Listeners")),
-            );
-        }
-        for c in info.cities.iter().take(5) {
-            stats = stats.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(div().text_base().font_weight(FontWeight::BOLD).child(format!("{}, {}", c.city, c.country)))
-                    .child(div().text_sm().text_color(theme::subdued()).child(format!("{} listeners", fmt_count(c.listeners)))),
-            );
-        }
+        let photo = info.gallery_image.clone().or_else(|| pick_image(&artist.images, 1000));
+        let width = (self.main_w - 48.).max(320.);
+        let picture = self.image(photo.as_deref(), width, cx);
+        // One paragraph, like Spotify's card: tags out, whitespace collapsed.
+        let bio = crate::app::strip_html(&info.bio).split_whitespace().collect::<Vec<_>>().join(" ");
         div()
             .flex()
             .flex_col()
@@ -1656,34 +1786,36 @@ impl Root {
             .child(div().text_2xl().font_weight(FontWeight::BOLD).child("About"))
             .child(
                 div()
-                    .max_w(px(820.))
-                    .rounded_lg()
+                    .relative()
+                    .w_full()
+                    .h(px(516.))
+                    .rounded(px(8.))
                     .overflow_hidden()
-                    .bg(theme::tile())
-                    .children(picture)
+                    .bg(gpui::rgb(0x282828))
+                    .when_some(picture, |d, image| d.child(img(image).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Cover)))
+                    .child(div().absolute().top_0().left_0().size_full().bg(linear_gradient(
+                        180.,
+                        linear_color_stop(with_alpha(gpui::black(), 0.), 0.),
+                        linear_color_stop(with_alpha(gpui::black(), 0.7), 1.),
+                    )))
                     .child(
                         div()
+                            .absolute()
+                            .left(px(40.))
+                            .bottom(px(40.))
+                            .max_w(px(592.))
                             .flex()
-                            .gap_8()
-                            .p_6()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_3()
-                                    .when(info.world_rank > 0, |d| {
-                                        d.child(
-                                            div()
-                                                .text_base()
-                                                .font_weight(FontWeight::BOLD)
-                                                .child(format!("#{} in the world", info.world_rank)),
-                                        )
-                                    })
-                                    .child(div().text_base().text_color(theme::subdued()).line_clamp(8).child(info.bio.clone())),
-                            )
-                            .child(stats),
+                            .flex_col()
+                            .gap_2()
+                            .when(info.monthly_listeners > 0, |d| {
+                                d.child(
+                                    div()
+                                        .text_base()
+                                        .font_weight(FontWeight::BOLD)
+                                        .child(format!("{} monthly listeners", fmt_count(info.monthly_listeners))),
+                                )
+                            })
+                            .when(!bio.is_empty(), |d| d.child(div().text_base().line_height(px(24.)).line_clamp(3).child(bio))),
                     ),
             )
             .into_any_element()

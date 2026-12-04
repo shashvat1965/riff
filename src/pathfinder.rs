@@ -378,7 +378,21 @@ pub struct Concert {
     pub city: String,
     /// `YYYY-MM-DD`.
     pub date: String,
+    /// `HH:MM`, the venue's local time; empty when unknown.
+    pub time: String,
     pub festival: bool,
+}
+
+/// The artist's pinned item ("Artist pick").
+#[derive(Clone, Debug)]
+pub struct ArtistPick {
+    pub comment: String,
+    pub title: String,
+    /// "Playlist", "Album", ...
+    pub subtitle: String,
+    pub uri: String,
+    pub background: Option<String>,
+    pub thumbnail: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -405,8 +419,19 @@ pub struct ArtistOverview {
     pub albums: Vec<Album>,
     pub related: Vec<Artist>,
     pub concerts: Vec<Concert>,
+    /// All upcoming concerts, of which `concerts` is the first page.
+    pub concert_count: usize,
     pub cities: Vec<City>,
     pub bio: String,
+    /// The photo on the About card.
+    pub gallery_image: Option<String>,
+    pub pick: Option<ArtistPick>,
+    /// "Featuring <artist>": Spotify playlists the artist is on.
+    pub featuring: Vec<Playlist>,
+    pub discovered_on: Vec<Playlist>,
+    /// "Artist Playlists": the artist's own playlists.
+    pub playlists: Vec<Playlist>,
+    pub appears_on: Vec<Album>,
 }
 
 pub async fn artist_overview(social: &Social, id: &str) -> Result<ArtistOverview> {
@@ -445,16 +470,35 @@ fn parse_artist_overview(a: &Value) -> Option<ArtistOverview> {
     albums.extend(releases("/singles"));
     albums.extend(releases("/compilations"));
     let popular = items(at(disco, "/popularReleasesAlbums")).iter().filter_map(album).collect();
-    let concerts = items(at(a, "/goods/events/concerts"))
+    // Two shapes seen: goods.events.concerts[] {venue, date} (older query)
+    // and goods.concerts[].data {location, startDateIsoString}.
+    let concert_list = if at(a, "/goods/concerts").is_object() { at(a, "/goods/concerts") } else { at(a, "/goods/events/concerts") };
+    let concerts: Vec<Concert> = items(concert_list)
         .iter()
-        .map(|c| Concert {
-            title: text(c, "/title").unwrap_or_default(),
-            venue: text(c, "/venue/name").unwrap_or_default(),
-            city: text(c, "/venue/location/name").unwrap_or_default(),
-            date: text(c, "/date/isoString").map(|d| d.chars().take(10).collect()).unwrap_or_default(),
-            festival: at(c, "/festival").as_bool().unwrap_or(false),
+        .map(|c| {
+            let c = unwrap(c);
+            let iso = text(c, "/startDateIsoString").or_else(|| text(c, "/date/isoString")).unwrap_or_default();
+            Concert {
+                title: text(c, "/title").unwrap_or_default(),
+                venue: text(c, "/location/name").or_else(|| text(c, "/venue/name")).unwrap_or_default(),
+                city: text(c, "/location/city").or_else(|| text(c, "/venue/location/name")).unwrap_or_default(),
+                date: iso.chars().take(10).collect(),
+                time: iso.get(11..16).unwrap_or("").to_string(),
+                festival: at(c, "/festival").as_bool().unwrap_or(false),
+            }
         })
         .collect();
+    let concert_count = at(concert_list, "/totalCount").as_u64().map(|n| n as usize).unwrap_or(concerts.len());
+    let playlists_at = |path: &str| -> Vec<Playlist> { items(at(a, path)).iter().filter_map(playlist).collect() };
+    let pin = at(a, "/profile/pinnedItem");
+    let pick = text(pin, "/uri").map(|uri| ArtistPick {
+        comment: text(pin, "/comment").unwrap_or_default(),
+        title: text(pin, "/title").unwrap_or_default(),
+        subtitle: text(pin, "/subtitle").unwrap_or_default(),
+        uri,
+        background: crate::api::pick_image(&sources(at(pin, "/backgroundImageV2/data")), 300),
+        thumbnail: crate::api::pick_image(&sources(at(pin, "/thumbnailImage/data")), 64),
+    });
     let cities = items(at(a, "/stats/topCities"))
         .iter()
         .map(|c| City {
@@ -478,7 +522,17 @@ fn parse_artist_overview(a: &Value) -> Option<ArtistOverview> {
         albums,
         related: items(at(a, "/relatedContent/relatedArtists")).iter().filter_map(artist).collect(),
         concerts,
+        concert_count,
         cities,
+        gallery_image: items(at(a, "/visuals/gallery")).first().and_then(|g| crate::api::pick_image(&sources(g), 600)),
+        pick,
+        featuring: playlists_at("/relatedContent/featuringV2"),
+        discovered_on: playlists_at("/relatedContent/discoveredOnV2"),
+        playlists: playlists_at("/profile/playlistsV2"),
+        appears_on: items(at(a, "/relatedContent/appearsOn"))
+            .iter()
+            .filter_map(|g| items(at(g, "/releases")).first().and_then(album))
+            .collect(),
         bio: text(a, "/profile/biography/text").map(|b| crate::social::clean_bio(&b)).unwrap_or_default(),
         artist: me,
     })
@@ -687,11 +741,22 @@ mod tests {
         assert_eq!(o.albums[1].album_type.as_deref(), Some("single"));
         assert_eq!(o.popular.len(), 1);
         assert_eq!(o.concerts[0].date, "2027-02-13");
+        assert_eq!(o.concerts[0].time, "19:30");
         assert_eq!(o.concerts[0].city, "Brisbane");
         assert_eq!(o.cities[0].listeners, 297460);
         assert_eq!(o.related[0].id, "R1");
         assert_eq!(o.header_image.as_deref(), Some("h"));
         assert_eq!(o.bio, "Formed in 2001.");
+    }
+
+    #[test]
+    fn parses_new_concert_shape() {
+        let v = json!({ "uri": "spotify:artist:A1", "profile": { "name": "B" },
+            "goods": { "concerts": { "totalCount": 14, "items": [{ "data": { "__typename": "ConcertV2", "festival": false,
+                "location": { "city": "Brisbane", "name": "Arena" }, "startDateIsoString": "2027-02-13T19:30+10:00", "title": "B" } }] } } });
+        let o = parse_artist_overview(&v).unwrap();
+        assert_eq!((o.concerts[0].city.as_str(), o.concerts[0].venue.as_str(), o.concerts[0].time.as_str()), ("Brisbane", "Arena", "19:30"));
+        assert_eq!(o.concert_count, 14);
     }
 
     #[test]
