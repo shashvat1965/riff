@@ -43,6 +43,7 @@ icons!(
     "equalizer", "heart", "heart_filled", "home", "home_filled", "library", "list", "music",
     "friends", "next", "now_playing", "pause", "play", "plus", "prev", "queue", "repeat", "repeat_one",
     "search", "shuffle", "user", "verified", "volume", "volume_low", "volume_mute", "podcast", "bookmark", "lyrics", "miniplayer", "fullscreen", "fullscreen_exit",
+    "add_circle", "pin",
 );
 
 impl AssetSource for Assets {

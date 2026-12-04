@@ -6,9 +6,9 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, div, linear_color_stop, linear_gradient, point, px, size,
 };
 
-use super::player::{slider, toggle_with_dot};
+use super::player::{bar_time, slider, toggle_with_dot_sized};
 use super::{When, fraction, icon, icon_button};
-use crate::app::{Drag, Repeat, Root, fmt_ms};
+use crate::app::{Drag, Repeat, Root};
 use crate::social::LyricLine;
 use crate::theme;
 
@@ -135,6 +135,8 @@ impl Root {
     fn transport(&mut self, prefix: &'static str, big: f32, cx: &mut Context<Self>) -> Div {
         let playing = self.playback.playing;
         let repeat_icon = if self.playback.repeat == Repeat::Track { "repeat_one" } else { "repeat" };
+        // Every side control shares one glyph size, scaled with the play button.
+        let side = (big * 0.4).round();
         let ids: [&'static str; 5] = match prefix {
             "fs" => ["fs-shuffle", "fs-prev", "fs-play", "fs-next", "fs-repeat"],
             _ => ["mini-shuffle", "mini-prev", "mini-play", "mini-next", "mini-repeat"],
@@ -144,8 +146,8 @@ impl Root {
             .items_center()
             .justify_center()
             .gap_5()
-            .child(toggle_with_dot(ids[0], "shuffle", self.playback.shuffle).on_click(cx.listener(|this, _, _, cx| this.toggle_shuffle(cx))))
-            .child(icon_button(ids[1], "prev", px(big * 0.5), false).on_click(cx.listener(|this, _, _, cx| this.previous(cx))))
+            .child(toggle_with_dot_sized(ids[0], "shuffle", self.playback.shuffle, px(side)).on_click(cx.listener(|this, _, _, cx| this.toggle_shuffle(cx))))
+            .child(icon_button(ids[1], "prev", px(side), false).on_click(cx.listener(|this, _, _, cx| this.previous(cx))))
             .child(
                 div()
                     .id(ids[2])
@@ -160,14 +162,15 @@ impl Root {
                     .child(icon(if playing { "pause" } else { "play" }, px(big * 0.45), gpui::black()))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_play(cx))),
             )
-            .child(icon_button(ids[3], "next", px(big * 0.5), false).on_click(cx.listener(|this, _, _, cx| this.next(false, cx))))
+            .child(icon_button(ids[3], "next", px(side), false).on_click(cx.listener(|this, _, _, cx| this.next(false, cx))))
             .child(
-                toggle_with_dot(ids[4], repeat_icon, self.playback.repeat != Repeat::Off)
+                toggle_with_dot_sized(ids[4], repeat_icon, self.playback.repeat != Repeat::Off, px(side))
                     .on_click(cx.listener(|this, _, _, cx| this.cycle_repeat(cx))),
             )
     }
 
     fn progress_row(&mut self, cx: &mut Context<Self>) -> Div {
+        let has_track = self.playback.current().is_some();
         let dur = self.playback.current().map(|t| t.duration_ms).unwrap_or(0);
         let pos = self.playback.position_ms();
         let frac = self.seek_preview.unwrap_or(if dur > 0 { pos as f32 / dur as f32 } else { 0. });
@@ -179,7 +182,7 @@ impl Root {
             .w_full()
             .text_xs()
             .text_color(gpui::rgba(0xffffffb3))
-            .child(div().w(px(40.)).text_right().child(fmt_ms(shown)))
+            .child(div().w(px(40.)).text_right().child(bar_time(shown, has_track)))
             .child(slider(
                 "seek",
                 frac,
@@ -191,7 +194,7 @@ impl Root {
                     cx.notify();
                 }),
             ))
-            .child(div().w(px(40.)).child(fmt_ms(dur)))
+            .child(div().w(px(40.)).child(bar_time(dur, has_track)))
     }
 
     // ------------------------------------------------------------ full screen
@@ -372,7 +375,7 @@ impl Root {
                     )
                     .when_some(like_id, |d, id| {
                         d.child(
-                            icon_button("mini-like", if liked { "check_circle" } else { "heart" }, px(16.), liked)
+                            icon_button("mini-like", if liked { "check_circle" } else { "add_circle" }, px(16.), liked)
                                 .on_click(cx.listener(move |this, _, _, cx| this.toggle_like(id.clone(), cx))),
                         )
                     }),

@@ -30,7 +30,7 @@ impl Root {
         jump: Jump,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let cover = self.cover(track.image(64).as_deref(), px(40.), px(4.), false, cx);
+        let cover = self.cover(track.image(64).as_deref(), px(48.), px(4.), false, cx);
         let title_color = if current { theme::green() } else { theme::text() };
         let id: gpui::SharedString = id.into();
         let hkey: gpui::SharedString = format!("{id}-{ix}").into();
@@ -41,8 +41,7 @@ impl Root {
             .flex()
             .items_center()
             .gap_3()
-            .px_2()
-            .py_1()
+            .p_2()
             .rounded_md()
             .cursor_pointer()
             .bg(super::fade(theme::row_hover(), ht))
@@ -52,7 +51,7 @@ impl Root {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .child(div().truncate().text_color(title_color).child(track.name.clone()))
+                    .child(div().truncate().text_base().text_color(title_color).child(track.name.clone()))
                     .child(div().truncate().text_sm().text_color(theme::subdued()).child(track.artist_names())),
             )
             .on_click(cx.listener(move |this, _, _, cx| match jump {
