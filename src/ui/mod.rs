@@ -6,6 +6,7 @@ pub mod menu;
 pub mod popup;
 mod pages;
 mod player;
+pub mod podcast;
 mod queue;
 mod skeleton;
 pub mod social;
@@ -129,6 +130,9 @@ impl Root {
     pub fn tile_cover(&mut self, tile: &Tile, size: Pixels, radius: Pixels, cx: &mut Context<Self>) -> AnyElement {
         if tile.kind == TileKind::Liked {
             return liked_cover(size, radius).into_any_element();
+        }
+        if tile.route == Route::Episodes {
+            return podcast::episodes_cover(size, radius).into_any_element();
         }
         self.cover(tile.image.as_deref(), size, radius, tile.kind == TileKind::Artist, cx)
     }

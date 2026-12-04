@@ -10,7 +10,7 @@ use gpui::{
 use super::{PopupKind, When, big_play, icon, icon_button, skeleton};
 use crate::api::{Track, pick_image};
 use crate::app::{
-    DiscoFilter, HomeData, Load, Root, Route, Tile, TileKind, fmt_count, fmt_date, fmt_ms, fmt_total,
+    DiscoFilter, HomeData, HomeFilter, Load, Root, Route, Tile, TileKind, fmt_count, fmt_date, fmt_ms, fmt_total,
 };
 use crate::theme;
 
@@ -19,6 +19,8 @@ pub enum RowSource {
     Collection(String),
     ArtistTop(String),
     Search,
+    /// The Episodes row of search results.
+    SearchEpisodes,
 }
 
 #[derive(Clone, Copy)]
@@ -125,11 +127,12 @@ pub(super) fn centered_message(title: &str, detail: Option<String>) -> AnyElemen
 }
 
 /// Home sections in display order: (route key, heading).
-const HOME_SECTIONS: [(&str, &str); 6] = [
+const HOME_SECTIONS: [(&str, &str); 7] = [
     ("recent", "Jump back in"),
     ("made-for-you", "Made For You"),
     ("top-artists", "Your top artists"),
     ("playlists", "Your playlists"),
+    ("your-shows", "Your shows"),
     ("albums", "Albums you saved"),
     ("on-repeat", "On repeat"),
 ];
@@ -141,6 +144,7 @@ fn home_tiles(h: &HomeData, key: &str) -> Vec<Tile> {
         "top-artists" => h.top_artists.clone(),
         "playlists" => h.your_playlists.clone(),
         "albums" => h.saved_albums.clone(),
+        "your-shows" => h.your_shows.clone(),
         "on-repeat" => {
             let mut seen = std::collections::HashSet::new();
             h.top_tracks
@@ -213,6 +217,7 @@ impl Root {
             Route::Search => self.render_search(window, cx),
             Route::Artist(id) => self.render_artist(&id, cx),
             Route::Section(key) => self.render_section(&key, cx),
+            Route::Episode(id) => self.render_episode_page(&id, cx),
             route => self.render_collection_page(&route, cx),
         }
     }
@@ -312,33 +317,48 @@ impl Root {
             .px_6()
             .pt_4()
             .pb_10()
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(chip("home-chip-all", "All", !self.home_music).on_click(cx.listener(|this, _, _, cx| {
-                        this.home_music = false;
-                        cx.notify();
-                    })))
-                    .child(chip("home-chip-music", "Music", self.home_music).on_click(cx.listener(|this, _, _, cx| {
-                        this.home_music = !this.home_music;
-                        cx.notify();
-                    }))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .child(div().text_3xl().font_weight(FontWeight::BOLD).child(greeting()))
-                    .child(div().flex().flex_col().gap_2().children(shortcut_rows)),
-            );
+            .child({
+                let mut chips = div().flex().gap_2();
+                for (i, (label, f)) in
+                    [("All", HomeFilter::All), ("Music", HomeFilter::Music), ("Podcasts", HomeFilter::Podcasts)]
+                        .into_iter()
+                        .enumerate()
+                {
+                    chips = chips.child(chip(("home-chip", i), label, self.home_filter == f).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            // Like Spotify: picking the active chip again goes back to All.
+                            this.home_filter = if this.home_filter == f { HomeFilter::All } else { f };
+                            if this.home_filter == HomeFilter::Podcasts {
+                                this.ensure_podcast_rows(cx);
+                            }
+                            cx.notify();
+                        },
+                    )));
+                }
+                chips
+            })
+            .when(self.home_filter != HomeFilter::Podcasts, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_4()
+                        .child(div().text_3xl().font_weight(FontWeight::BOLD).child(greeting()))
+                        .child(div().flex().flex_col().gap_2().children(shortcut_rows)),
+                )
+            });
 
-        let music_only = self.home_music;
+        let filter = self.home_filter;
+        if filter == HomeFilter::Podcasts {
+            content = self.podcast_home_rows(content, &sections, cx);
+        }
         for (sec_ix, (key, title, tiles)) in sections.into_iter().enumerate() {
-            // "Music" narrows Home to artists and albums.
-            if music_only && key == "playlists" {
+            // "Music" leaves out your own playlists and podcasts.
+            if filter == HomeFilter::Music && matches!(key, "playlists" | "your-shows") {
                 continue;
+            }
+            if filter == HomeFilter::Podcasts {
+                break;
             }
             if tiles.is_empty() {
                 continue;
@@ -370,6 +390,27 @@ impl Root {
                     .child(content),
             )
             .into_any_element()
+    }
+
+    /// Home under the Podcasts chip: your shows, then topic rows.
+    fn podcast_home_rows(&mut self, mut content: Div, sections: &[(&str, &str, Vec<Tile>)], cx: &mut Context<Self>) -> Div {
+        let yours = sections.iter().find(|(k, _, _)| *k == "your-shows").map(|(_, _, t)| t.clone()).unwrap_or_default();
+        if !yours.is_empty() {
+            let show_all = (yours.len() > cards_that_fit(self.main_w)).then(|| Route::Section("your-shows".into()));
+            content = content.child(self.render_card_row(400, "Your shows", &yours, show_all, cx));
+        }
+        match self.podcast_rows.clone() {
+            Some(Load::Ready(rows)) => {
+                for (i, (title, tiles)) in rows.iter().enumerate() {
+                    content = content.child(self.render_card_row(401 + i, title, tiles, None, cx));
+                }
+            }
+            Some(Load::Failed(err)) => {
+                content = content.child(centered_message("Couldn't load podcasts", Some(err)));
+            }
+            _ => content = content.child(skeleton::card_rows(2)),
+        }
+        content
     }
 
     fn render_shortcut(&mut self, ix: usize, tile: Tile, cx: &mut Context<Self>) -> AnyElement {
@@ -594,7 +635,8 @@ impl Root {
             header_color(self.image_color(image.as_deref(), cx))
         };
         let t = bar_opacity(offset, HEADER_H - BAR_H - 60.);
-        let show_table = offset >= HEADER_H + ACTION_H - BAR_H;
+        let podcast = matches!(route, Route::Show(_) | Route::Episodes);
+        let show_table = !podcast && offset >= HEADER_H + ACTION_H - BAR_H;
 
         let key2 = key.clone();
         let mut page = div().relative().size_full().child(
@@ -635,6 +677,11 @@ impl Root {
             return self.render_collection_footer(footer, more_by, artist, cx);
         }
         let track = c.tracks[ix - 1].clone();
+        let podcast = matches!(c.route, Route::Show(_) | Route::Episodes);
+        if podcast {
+            let with_show = c.route == Route::Episodes;
+            return self.render_episode_row(RowSource::Collection(key.to_string()), ix - 1, &track, with_show, cx);
+        }
         self.render_track_row(RowSource::Collection(key.to_string()), ix - 1, &track, cols, cx)
     }
 
@@ -684,13 +731,20 @@ impl Root {
         let avatar_url = c.avatar.clone();
         let year = c.year.clone();
         let liked = route == Route::Liked;
-        let color = if liked {
+        let show = c.show.clone();
+        let podcast = matches!(route, Route::Show(_) | Route::Episodes);
+        let episodes_page = route == Route::Episodes;
+        let color = if episodes_page {
+            Hsla::from(gpui::rgb(0x056952))
+        } else if liked {
             Hsla::from(gpui::rgb(0x5038a0))
         } else {
             header_color(self.image_color(image.as_deref(), cx))
         };
         let cover_sz = if self.main_w < 640. { 160. } else { 232. };
-        let cover = if liked {
+        let cover = if episodes_page {
+            super::podcast::episodes_cover(px(cover_sz), px(6.)).shadow_2xl().into_any_element()
+        } else if liked {
             super::liked_cover(px(cover_sz), px(6.)).shadow_2xl().into_any_element()
         } else {
             div()
@@ -735,6 +789,16 @@ impl Root {
                         })),
                 )
                 .child(div().child(rest))
+        } else if show.is_some() {
+            // A show: just the publisher, large and bold, as in Spotify.
+            div().min_w_0().truncate().text_2xl().font_weight(FontWeight::BOLD).child(owner_line.clone())
+        } else if episodes_page {
+            div()
+                .min_w_0()
+                .truncate()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .child(format!("{owner_line} • {count} episodes"))
         } else {
             div()
                 .flex()
@@ -745,6 +809,7 @@ impl Root {
                 .font_weight(FontWeight::MEDIUM)
                 .child(format!("{owner_line} • {songs}"))
         };
+        let following_show = show.as_ref().is_some_and(|s| self.follows_show(&s.id));
 
         div()
             .flex()
@@ -808,10 +873,21 @@ impl Root {
                             .child(big_play("collection-play", px(56.), playing).on_click(cx.listener(
                                 move |this, _, _, cx| this.play_route(&play_route, cx),
                             )))
-                            .child(
-                                icon_button("collection-shuffle", "shuffle", px(28.), self.playback.shuffle)
-                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_shuffle(cx))),
-                            )
+                            .when(!podcast, |d| {
+                                d.child(
+                                    icon_button("collection-shuffle", "shuffle", px(28.), self.playback.shuffle)
+                                        .on_click(cx.listener(|this, _, _, cx| this.toggle_shuffle(cx))),
+                                )
+                            })
+                            .when_some(show.clone(), |d, show| {
+                                d.child(
+                                    super::podcast::outline_pill(
+                                        "show-follow",
+                                        if following_show { "Following" } else { "Follow" },
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_follow_show(show.clone(), cx))),
+                                )
+                            })
                             .child(
                                 icon_button("collection-more", "dots", px(28.), false).on_click(cx.listener({
                                     let route = route.clone();
@@ -821,7 +897,20 @@ impl Root {
                                 })),
                             ),
                     )
-                    .child(table_header(cols)),
+                    .when_else(
+                        podcast,
+                        |d| {
+                            d.child(
+                                div()
+                                    .px_6()
+                                    .pb_2()
+                                    .text_2xl()
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(if episodes_page { "" } else { "All Episodes" }),
+                            )
+                        },
+                        |d| d.child(table_header(cols)),
+                    ),
             )
             .into_any_element()
     }
@@ -848,7 +937,7 @@ impl Root {
         let id_prefix: SharedString = match &source {
             RowSource::Collection(k) => format!("row-{k}").into(),
             RowSource::ArtistTop(id) => format!("top-{id}").into(),
-            RowSource::Search => "search-row".into(),
+            RowSource::Search | RowSource::SearchEpisodes => "search-row".into(),
         };
         let src_dbl = source.clone();
         let src_btn = source.clone();
@@ -1061,6 +1150,10 @@ impl Root {
             },
             RowSource::Search => match &self.search {
                 Some(Load::Ready(r)) => (r.tracks.clone(), None),
+                _ => return,
+            },
+            RowSource::SearchEpisodes => match &self.search {
+                Some(Load::Ready(r)) => (r.episodes.clone(), None),
                 _ => return,
             },
         };

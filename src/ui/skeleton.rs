@@ -213,3 +213,45 @@ pub fn grid_page() -> AnyElement {
         div().size_full().overflow_hidden().flex().flex_col().gap_4().p_6().child(block(Some(220.), 28., 6.)).child(rows),
     )
 }
+
+/// `n` titled card rows, for a Home section that is still loading.
+pub fn card_rows(n: usize) -> AnyElement {
+    let mut col = div().flex().flex_col().gap_8();
+    for i in 0..n {
+        col = col.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(block(Some(160. + 40. * i as f32), 24., 6.))
+                .child(card_row(8, false)),
+        );
+    }
+    pulse("sk-card-rows", col)
+}
+
+/// Episode rows on a show page / Your Episodes while loading.
+pub fn episode_rows(n: usize) -> Div {
+    let mut rows = div().flex().flex_col().px_6();
+    for _ in 0..n {
+        rows = rows.child(
+            div()
+                .py_4()
+                .px_4()
+                .flex()
+                .gap_4()
+                .child(block(Some(112.), 112., 8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(block(Some(320.), 16., 4.))
+                        .child(block(None, 12., 4.))
+                        .child(block(Some(200.), 12., 4.)),
+                ),
+        );
+    }
+    rows
+}

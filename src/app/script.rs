@@ -134,18 +134,10 @@ pub async fn run(this: WeakEntity<Root>, cx: &mut AsyncWindowContext, script: Pa
                 cx.background_executor().timer(Duration::from_millis(60)).await;
             }
             "route" if !a.is_empty() => {
-                // Navigate directly: home | liked | search | playlist:ID | album:ID | artist:ID
+                // Navigate directly: any route key (home, liked, search, episodes, playlist:ID, show:ID, ...)
                 let r = a[0].to_string();
                 let _ = this.update_in(cx, |root, window, cx| {
-                    let target = match r.split_once(':') {
-                        Some(("playlist", id)) => Some(super::Route::Playlist(id.into())),
-                        Some(("album", id)) => Some(super::Route::Album(id.into())),
-                        Some(("artist", id)) => Some(super::Route::Artist(id.into())),
-                        None if r == "liked" => Some(super::Route::Liked),
-                        None if r == "search" => Some(super::Route::Search),
-                        None if r == "home" => Some(super::Route::Home),
-                        _ => None,
-                    };
+                    let target = super::glue::route_from_key(&r);
                     match target {
                         Some(t) => root.navigate(t, window, cx),
                         None => log::warn!("script: bad route {r}"),

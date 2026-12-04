@@ -59,6 +59,95 @@ pub struct Track {
     /// Not from the API: when the track was added to the playlist/library.
     #[serde(skip)]
     pub added_at: Option<String>,
+    /// Set when this is a podcast episode (mapped into a Track so the queue,
+    /// player bar and Now playing handle it like any song).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode: Option<EpisodeMeta>,
+}
+
+/// Podcast-only fields of an episode. Its show is the Track's single artist
+/// (no id) and album (`album.id` stays None; `show_id` routes to the show).
+#[derive(Clone, Debug, Deserialize, serde::Serialize, Default, PartialEq)]
+pub struct EpisodeMeta {
+    #[serde(default)]
+    pub show_id: Option<String>,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub release_date: Option<String>,
+    #[serde(default)]
+    pub resume_ms: u64,
+    #[serde(default)]
+    pub fully_played: bool,
+}
+
+/// A podcast.
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
+pub struct Show {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub publisher: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub images: Vec<Image>,
+    #[serde(default)]
+    pub total_episodes: Option<u32>,
+}
+
+impl Show {
+    pub fn image(&self, min_width: u32) -> Option<String> {
+        pick_image(&self.images, min_width)
+    }
+}
+
+/// An episode object (from any endpoint) as a Track. `show` fills in the
+/// show when the object doesn't carry one (a show's own episode list).
+pub fn episode_track(v: &Value, show: Option<&Show>) -> Option<Track> {
+    if v.is_null() {
+        return None;
+    }
+    let own_show: Option<Show> = v.get("show").and_then(|s| serde_json::from_value(s.clone()).ok());
+    let show = own_show.as_ref().or(show);
+    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
+    let mut images: Vec<Image> = v
+        .get("images")
+        .and_then(|i| serde_json::from_value(i.clone()).ok())
+        .unwrap_or_default();
+    if images.is_empty() {
+        images = show.map(|s| s.images.clone()).unwrap_or_default();
+    }
+    let show_name = show.map(|s| s.name.clone()).unwrap_or_default();
+    let resume = v.get("resume_point");
+    Some(Track {
+        id: s("id"),
+        uri: s("uri")?,
+        name: s("name")?,
+        duration_ms: v.get("duration_ms").and_then(|d| d.as_u64()).unwrap_or(0),
+        artists: vec![ArtistRef { id: None, name: show_name.clone() }],
+        album: Some(AlbumRef {
+            id: None,
+            name: show_name,
+            images,
+            release_date: s("release_date"),
+            album_type: Some("show".into()),
+            artists: Vec::new(),
+        }),
+        explicit: v.get("explicit").and_then(|e| e.as_bool()).unwrap_or(false),
+        added_at: None,
+        episode: Some(EpisodeMeta {
+            show_id: show.map(|s| s.id.clone()),
+            description: s("html_description")
+                .map(|h| html_to_text(&h))
+                .filter(|d| !d.is_empty())
+                .or_else(|| s("description"))
+                .unwrap_or_default(),
+            release_date: s("release_date"),
+            resume_ms: resume.and_then(|r| r.get("resume_position_ms")).and_then(|x| x.as_u64()).unwrap_or(0),
+            fully_played: resume.and_then(|r| r.get("fully_played")).and_then(|x| x.as_bool()).unwrap_or(false),
+        }),
+    })
 }
 
 impl Track {
@@ -225,6 +314,8 @@ pub struct SearchResults {
     pub artists: Vec<Artist>,
     pub albums: Vec<Album>,
     pub playlists: Vec<Playlist>,
+    pub shows: Vec<Show>,
+    pub episodes: Vec<Track>,
 }
 
 #[derive(Debug, Clone, Deserialize, serde::Serialize)]
@@ -710,6 +801,10 @@ impl Api {
             albums: Option<Paging<Value>>,
             #[serde(default)]
             playlists: Option<Paging<Value>>,
+            #[serde(default)]
+            shows: Option<Paging<Value>>,
+            #[serde(default)]
+            episodes: Option<Paging<Value>>,
         }
         fn items<T: DeserializeOwned>(p: Option<Paging<Value>>) -> Vec<T> {
             p.map(|p| p.items.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect())
@@ -717,7 +812,12 @@ impl Api {
         }
         let url = url::Url::parse_with_params(
             &format!("{BASE}search"),
-            &[("q", q), ("type", "track,artist,album,playlist"), ("limit", &limit.to_string())],
+            &[
+                ("q", q),
+                ("type", "track,artist,album,playlist,show,episode"),
+                ("limit", &limit.to_string()),
+                ("market", "from_token"),
+            ],
         )?;
         let raw: Raw = self.get(url.as_str()).await?;
         Ok(SearchResults {
@@ -725,6 +825,11 @@ impl Api {
             artists: items(raw.artists),
             albums: items(raw.albums),
             playlists: items(raw.playlists),
+            shows: items(raw.shows),
+            episodes: raw
+                .episodes
+                .map(|p| p.items.iter().filter_map(|v| episode_track(v, None)).collect())
+                .unwrap_or_default(),
         })
     }
 
@@ -853,13 +958,136 @@ impl Api {
         serde_json::from_slice(&bytes).context("decode created playlist")
     }
 
+    // ------------------------------------------------------------ podcasts
+
+    /// Shows you follow, most recently added first.
+    pub async fn saved_shows(&self) -> Result<Vec<Show>> {
+        let raw: Vec<Value> = self.get_all("me/shows?limit=50", 500).await?;
+        Ok(raw
+            .into_iter()
+            .filter_map(|mut v| serde_json::from_value(v.get_mut("show")?.take()).ok())
+            .collect())
+    }
+
+    /// How many episodes you saved, without fetching them.
+    pub async fn saved_episode_count(&self) -> Result<u32> {
+        let p: Paging<Value> = self.get("me/episodes?limit=1").await?;
+        Ok(p.total.unwrap_or(0))
+    }
+
+    /// "Your Episodes": episodes you saved.
+    pub async fn saved_episodes(&self) -> Result<Vec<Track>> {
+        let raw: Vec<Value> = self.get_all("me/episodes?limit=50&market=from_token", 500).await?;
+        Ok(raw
+            .into_iter()
+            .filter_map(|v| {
+                let mut t = episode_track(v.get("episode")?, None)?;
+                t.added_at = v.get("added_at").and_then(|a| a.as_str()).map(str::to_string);
+                Some(t)
+            })
+            .collect())
+    }
+
+    /// A show and its newest episodes (up to 200; Spotify's app also pages).
+    pub async fn show(&self, id: &str) -> Result<(Show, Vec<Track>)> {
+        let show: Show = self.get(&format!("shows/{id}?market=from_token")).await?;
+        let raw = self.get_all_raw(&format!("shows/{id}/episodes?limit=50&market=from_token"), 200).await?;
+        let eps = raw.iter().filter_map(|v| episode_track(v, Some(&show))).collect();
+        Ok((show, eps))
+    }
+
+    pub async fn episode(&self, id: &str) -> Result<Track> {
+        let v: Value = self.get(&format!("episodes/{id}?market=from_token")).await?;
+        episode_track(&v, None).context("decode episode")
+    }
+
+    /// Shows matching a query (Home's podcast rows).
+    pub async fn search_shows(&self, q: &str, limit: u32) -> Result<Vec<Show>> {
+        #[derive(Deserialize)]
+        struct Raw {
+            shows: Paging<Value>,
+        }
+        let url = url::Url::parse_with_params(
+            &format!("{BASE}search"),
+            &[("q", q), ("type", "show"), ("limit", &limit.to_string()), ("market", "from_token")],
+        )?;
+        let raw: Raw = self.get(url.as_str()).await?;
+        Ok(raw.shows.items.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect())
+    }
+
+    pub async fn is_saved_show(&self, id: &str) -> Result<bool> {
+        let v: Vec<bool> = self.get(&format!("me/shows/contains?ids={id}")).await?;
+        Ok(v.first().copied().unwrap_or(false))
+    }
+
+    pub async fn set_saved_show(&self, id: &str, saved: bool) -> Result<()> {
+        let method = if saved { reqwest::Method::PUT } else { reqwest::Method::DELETE };
+        self.send(method, &format!("me/shows?ids={id}")).await?;
+        Ok(())
+    }
+
+    pub async fn set_saved_episode(&self, id: &str, saved: bool) -> Result<()> {
+        let method = if saved { reqwest::Method::PUT } else { reqwest::Method::DELETE };
+        self.send(method, &format!("me/episodes?ids={id}")).await?;
+        Ok(())
+    }
+
     pub async fn image_bytes(&self, url: &str) -> Result<Vec<u8>> {
         Ok(self.http.get(url).send().await?.error_for_status()?.bytes().await?.to_vec())
     }
 }
 
+/// Episode show notes as plain text, keeping their paragraph and line breaks
+/// (the plain `description` field runs every paragraph together).
+pub fn html_to_text(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(lt) = rest.find('<') {
+        out.push_str(&rest[..lt]);
+        let Some(gt) = rest[lt..].find('>') else {
+            rest = &rest[lt..];
+            break;
+        };
+        let tag = rest[lt + 1..lt + gt].trim().to_ascii_lowercase();
+        let name = tag.trim_start_matches('/').split(|c: char| c.is_whitespace() || c == '/').next().unwrap_or("");
+        match name {
+            "br" => out.push('\n'),
+            "p" | "div" | "ul" | "ol" if tag.starts_with('/') => out.push_str("\n\n"),
+            "li" if !tag.starts_with('/') => out.push_str("\n• "),
+            _ => {}
+        }
+        rest = &rest[lt + gt + 1..];
+    }
+    out.push_str(rest);
+    let out = out
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ");
+    // At most one blank line in a row.
+    let mut text = String::new();
+    let mut blank = 0;
+    for line in out.lines().map(str::trim_end) {
+        if line.trim().is_empty() {
+            blank += 1;
+            if blank > 1 {
+                continue;
+            }
+        } else {
+            blank = 0;
+        }
+        text.push_str(line);
+        text.push('\n');
+    }
+    text.trim().to_string()
+}
+
 /// Playlist / library items wrap the track (`track`, or `item` in newer API
-/// responses) with `added_at`; episodes and local files are skipped.
+/// responses) with `added_at`; episodes become episode Tracks, local files
+/// are skipped.
 fn parse_item(mut v: Value) -> Option<Track> {
     let added_at = v.get("added_at").and_then(|a| a.as_str()).map(str::to_string);
     let inner = match v.get_mut("track") {
@@ -867,7 +1095,9 @@ fn parse_item(mut v: Value) -> Option<Track> {
         _ => v.get_mut("item")?.take(),
     };
     if inner.get("type").and_then(|t| t.as_str()) == Some("episode") {
-        return None;
+        let mut t = episode_track(&inner, None)?;
+        t.added_at = added_at;
+        return Some(t);
     }
     if inner.get("is_local").and_then(|l| l.as_bool()) == Some(true) {
         return None;
@@ -1115,5 +1345,40 @@ mod made_for_you_tests {
         assert!(is_refused(&anyhow!("GET playlists/x/tracks -> 403 Forbidden: {{}}")));
         assert!(!is_refused(&anyhow!("GET playlists/x -> 429 Too Many Requests")));
         assert!(!is_refused(&anyhow!("GET playlists/x -> 500")));
+    }
+
+    #[test]
+    fn episodes_become_tracks() {
+        let show = Show {
+            id: "s1".into(),
+            name: "The Show".into(),
+            publisher: "Pub".into(),
+            description: String::new(),
+            images: vec![Image { url: "show.jpg".into(), width: Some(640) }],
+            total_episodes: None,
+        };
+        let v = serde_json::json!({
+            "id": "e1", "uri": "spotify:episode:e1", "name": "Ep 1", "duration_ms": 3_600_000,
+            "description": "About things", "release_date": "2026-11-30", "images": [],
+            "resume_point": {"fully_played": false, "resume_position_ms": 600_000}
+        });
+        let t = episode_track(&v, Some(&show)).unwrap();
+        assert_eq!(t.artist_names(), "The Show");
+        assert_eq!(t.image(300).as_deref(), Some("show.jpg"));
+        let ep = t.episode.unwrap();
+        assert_eq!(ep.show_id.as_deref(), Some("s1"));
+        assert_eq!(ep.resume_ms, 600_000);
+        // A playlist item that is an episode is kept now.
+        let item = serde_json::json!({"added_at": "2026-01-01", "track": {"type": "episode", "uri": "spotify:episode:e2",
+            "name": "Ep 2", "show": {"id": "s2", "name": "Other"}}});
+        let t = parse_item(item).unwrap();
+        assert_eq!(t.artist_names(), "Other");
+        assert_eq!(t.added_at.as_deref(), Some("2026-01-01"));
+    }
+
+    #[test]
+    fn show_notes_keep_breaks() {
+        let t = html_to_text("<p>Hi &amp; welcome</p><p>Links:<br/>a.com</p><ul><li>one</li><li>two</li></ul>");
+        assert_eq!(t, "Hi & welcome\n\nLinks:\na.com\n\n• one\n• two");
     }
 }

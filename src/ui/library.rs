@@ -258,6 +258,9 @@ impl Root {
             let active = filter == Some(kind);
             div()
                 .id(id)
+                .flex_none()
+                // Like Spotify: once a type is picked only it (and the x) shows.
+                .when(filter.is_some() && !active, |d| d.hidden())
                 .px_3()
                 .py(px(6.))
                 .rounded_full()
@@ -435,6 +438,8 @@ impl Root {
             )
             .child(
                 div()
+                    .id("lib-chips")
+                    .overflow_x_scroll()
                     .flex()
                     .gap_2()
                     .px_4()
@@ -459,7 +464,8 @@ impl Root {
                     })
                     .child(chip("chip-pl", "Playlists", TileKind::Playlist, cx))
                     .child(chip("chip-al", "Albums", TileKind::Album, cx))
-                    .child(chip("chip-ar", "Artists", TileKind::Artist, cx)),
+                    .child(chip("chip-ar", "Artists", TileKind::Artist, cx))
+                    .child(chip("chip-pod", "Podcasts", TileKind::Show, cx)),
             )
             .child(
                 div()

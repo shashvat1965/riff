@@ -14,7 +14,7 @@ use gpui::{AppContext as _,
 use librespot_playback::player::PlayerEvent;
 use rand::seq::SliceRandom;
 
-use crate::api::{Album, Api, Artist, Playlist, SearchResults, Track, User, pick_image};
+use crate::api::{Album, Api, Artist, Playlist, SearchResults, Show, Track, User, pick_image};
 use crate::engine::Engine;
 use crate::images::Images;
 use crate::rt;
@@ -36,6 +36,12 @@ pub enum Route {
     Playlist(String),
     Album(String),
     Artist(String),
+    /// A podcast and its episodes.
+    Show(String),
+    /// One podcast episode.
+    Episode(String),
+    /// "Your Episodes": saved podcast episodes.
+    Episodes,
     /// "Show all" grid. Keys: recent, top-artists, playlists, albums,
     /// on-repeat, disco:<artist id>, related:<artist id>.
     Section(String),
@@ -48,6 +54,8 @@ impl Route {
             Route::Liked => Some("liked".into()),
             Route::Playlist(id) => Some(format!("playlist:{id}")),
             Route::Album(id) => Some(format!("album:{id}")),
+            Route::Show(id) => Some(format!("show:{id}")),
+            Route::Episodes => Some("episodes".into()),
             _ => None,
         }
     }
@@ -66,6 +74,8 @@ pub enum TileKind {
     Playlist,
     Album,
     Artist,
+    Show,
+    Episode,
 }
 
 #[derive(Clone)]
@@ -117,6 +127,39 @@ impl Tile {
             kind: TileKind::Artist,
         }
     }
+    pub fn show(s: &Show) -> Self {
+        Tile {
+            title: s.name.clone().into(),
+            subtitle: if s.publisher.is_empty() { "Podcast".into() } else { format!("Podcast • {}", s.publisher).into() },
+            image: s.image(300),
+            route: Route::Show(s.id.clone()),
+            kind: TileKind::Show,
+        }
+    }
+    /// An episode card: date and length underneath, as on Spotify's Home.
+    pub fn episode(t: &Track) -> Option<Self> {
+        let ep = t.episode.as_ref()?;
+        let date = ep.release_date.as_deref().map(fmt_date).unwrap_or_default();
+        Some(Tile {
+            title: t.name.clone().into(),
+            subtitle: format!("{date} • {}", fmt_episode_len(t.duration_ms)).trim_start_matches(" • ").to_string().into(),
+            image: t.image(300),
+            route: Route::Episode(t.id.clone()?),
+            kind: TileKind::Episode,
+        })
+    }
+    pub fn your_episodes(count: Option<usize>) -> Self {
+        Tile {
+            title: "Your Episodes".into(),
+            subtitle: match count {
+                Some(n) => format!("Saved & downloaded episodes • {n}").into(),
+                None => "Saved & downloaded episodes".into(),
+            },
+            image: None,
+            route: Route::Episodes,
+            kind: TileKind::Show,
+        }
+    }
     pub fn liked(count: Option<usize>) -> Self {
         Tile {
             title: "Liked Songs".into(),
@@ -148,6 +191,8 @@ pub struct Collection {
     pub footer: Vec<String>,
     pub more_by: Vec<Tile>,
     pub year: Option<String>,
+    /// Set on a show page.
+    pub show: Option<Show>,
 }
 
 impl Collection {
@@ -189,6 +234,17 @@ pub struct HomeData {
     /// Spotify's personal mixes (Daily Mix, Discover Weekly, ...); empty
     /// without a shared login, which hides the row.
     pub made_for_you: Vec<Tile>,
+    /// Shows you follow.
+    pub your_shows: Vec<Tile>,
+}
+
+/// The chips at the top of Home.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum HomeFilter {
+    #[default]
+    All,
+    Music,
+    Podcasts,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -361,7 +417,14 @@ pub struct Root {
     /// Artist id -> whether the user follows them (None while loading).
     pub following: HashMap<String, Option<bool>>,
     /// Home filter chip: false = All, true = Music.
-    pub home_music: bool,
+    pub home_filter: HomeFilter,
+    /// Home's podcast rows (heading, shows), fetched the first time the
+    /// Podcasts chip is picked.
+    pub podcast_rows: Option<Load<Vec<(String, Vec<Tile>)>>>,
+    /// Episode pages by id.
+    pub episodes: HashMap<String, Load<Track>>,
+    /// Episodes in Your Episodes (filled as pages that show them load).
+    pub saved_episode_ids: HashSet<String>,
     /// (authorize URL, which login) while a browser login is pending.
     pub login_prompt: Option<(String, &'static str)>,
     pub api: Api,
@@ -434,7 +497,10 @@ impl Root {
 
         let mut this = Self {
             following: HashMap::new(),
-            home_music: false,
+            home_filter: HomeFilter::default(),
+            podcast_rows: None,
+            episodes: HashMap::new(),
+            saved_episode_ids: HashSet::new(),
             login_prompt: None,
             api,
             engine: EngineState::Connecting,
@@ -717,7 +783,7 @@ impl Root {
                 async move {
                     let t0 = Instant::now();
                     let t = |name: &'static str| move || log::info!("timing: refresh {name} +{} ms", t0.elapsed().as_millis());
-                    let (me, pl, al, ar, recent, top_artists, top_tracks, liked_count, made) = tokio::join!(
+                    let (me, pl, al, ar, recent, top_artists, top_tracks, liked_count, made, shows, ep_count) = tokio::join!(
                         async { let r = api.me().await; t("me")(); r },
                         async { let r = api.my_playlists().await; t("playlists")(); r },
                         async { let r = api.saved_albums().await; t("albums")(); r },
@@ -727,6 +793,8 @@ impl Root {
                         async { let r = api.top_tracks().await; t("top_tracks")(); r },
                         async { let r = api.liked_count().await; t("liked_count")(); r },
                         async { let r = api.made_for_you().await; t("made_for_you")(); r },
+                        async { let r = api.saved_shows().await; t("shows")(); r },
+                        async { let r = api.saved_episode_count().await; t("episode_count")(); r },
                     );
                     anyhow::Ok(Snapshot {
                         me: me.ok(),
@@ -745,6 +813,8 @@ impl Root {
                             }
                             Snapshot::load().map(|s| s.made_for_you).unwrap_or_default()
                         }),
+                        shows: shows.unwrap_or_else(|e| { log::warn!("saved shows: {e:#}"); Vec::new() }),
+                        episode_count: ep_count.ok(),
                     })
                 }
             })
@@ -943,6 +1013,10 @@ impl Root {
         tiles.extend(snap.playlists.iter().map(Tile::playlist));
         tiles.extend(snap.albums.iter().map(Tile::album));
         tiles.extend(snap.artists.iter().map(Tile::artist));
+        if snap.episode_count.is_some_and(|n| n > 0) {
+            tiles.insert(1, Tile::your_episodes(snap.episode_count.map(|n| n as usize)));
+        }
+        tiles.extend(snap.shows.iter().map(Tile::show));
         self.home = Load::Ready(build_home(
             &tiles,
             &snap.albums,
@@ -950,6 +1024,7 @@ impl Root {
             snap.top_artists.clone(),
             snap.top_tracks.clone(),
             &snap.made_for_you,
+            &snap.shows,
         ));
         // Spotify's mixes also sit in Your Library (after your own
         // playlists), as in Spotify's app; Home keeps them in their own row.
@@ -1002,6 +1077,7 @@ impl Root {
             footer: Vec::new(),
             more_by: Vec::new(),
             year: None,
+            show: None,
         }
     }
 
@@ -1083,6 +1159,34 @@ impl Root {
             return;
         }
 
+        if let Route::Episode(id) = route {
+            if !self.episodes.contains_key(id) {
+                self.episodes.insert(id.clone(), Load::Loading);
+                let api = self.api.clone();
+                let id = id.clone();
+                cx.spawn(async move |this, cx| {
+                    let res = rt::run({
+                        let id = id.clone();
+                        async move { api.episode(&id).await }
+                    })
+                    .await;
+                    this.update(cx, |this, cx| {
+                        let ok = res.is_ok();
+                        this.episodes.insert(id.clone(), res.map_or_else(|e| Load::Failed(format!("{e:#}")), Load::Ready));
+                        if play && ok {
+                            this.play_route(&Route::Episode(id), cx);
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .detach();
+            } else if play {
+                self.play_route(route, cx);
+            }
+            return;
+        }
+
         let Some(key) = route.collection_key() else { return };
         match self.collections.get(&key) {
             Some(Load::Ready(_)) => {
@@ -1101,6 +1205,10 @@ impl Root {
         }
         self.collections.insert(key.clone(), Load::Loading);
         let nav_start = Instant::now();
+        if matches!(route, Route::Show(_) | Route::Episodes) {
+            self.load_podcast_collection(route.clone(), key, play, cx);
+            return;
+        }
         if let Route::Playlist(id) = route {
             // Show the last-seen copy straight from disk while the network
             // fetch (below) checks whether it is still current.
@@ -1153,6 +1261,134 @@ impl Root {
                 if play {
                     this.play_route(&route, cx);
                 }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// A show page or Your Episodes: episodes in a collection, so playback,
+    /// the queue and the sticky header work as on any list.
+    fn load_podcast_collection(&mut self, route: Route, key: String, play: bool, cx: &mut Context<Self>) {
+        let api = self.api.clone();
+        cx.spawn(async move |this, cx| {
+            let r2 = route.clone();
+            let fetched = rt::run(async move {
+                match r2 {
+                    Route::Show(id) => api.show(&id).await.map(|(s, eps)| (Some(s), eps)),
+                    _ => api.saved_episodes().await.map(|eps| (None, eps)),
+                }
+            })
+            .await;
+            this.update(cx, |this, cx| {
+                let loaded = match fetched {
+                    Ok((Some(show), eps)) => {
+                        let desc = Some(strip_html(&show.description)).filter(|d| !d.is_empty()).map(Into::into);
+                        let mut c = this.make_collection(
+                            route.clone(),
+                            "Podcast",
+                            show.name.clone().into(),
+                            desc,
+                            show.publisher.clone().into(),
+                            show.image(640),
+                            eps,
+                            false,
+                        );
+                        c.show = Some(show);
+                        Load::Ready(c)
+                    }
+                    Ok((None, eps)) => {
+                        this.saved_episode_ids = eps.iter().filter_map(|t| t.id.clone()).collect();
+                        Load::Ready(this.make_collection(
+                        route.clone(),
+                        "Playlist",
+                        "Your Episodes".into(),
+                        None,
+                        this.me_name(),
+                        None,
+                        eps,
+                        false,
+                    ))
+                    }
+                    Err(e) => Load::Failed(format!("{e:#}")),
+                };
+                this.collections.insert(key, loaded);
+                if play {
+                    this.play_route(&route, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Whether you follow a show (it is in Your Library).
+    pub fn follows_show(&self, id: &str) -> bool {
+        matches!(&self.library, Load::Ready(tiles) if tiles.iter().any(|t| t.route == Route::Show(id.to_string())))
+    }
+
+    /// Follow / unfollow a show: updates Your Library at once, then Spotify.
+    pub fn toggle_follow_show(&mut self, show: Show, cx: &mut Context<Self>) {
+        let follow = !self.follows_show(&show.id);
+        if let Load::Ready(tiles) = &mut self.library {
+            if follow {
+                let at = tiles.iter().position(|t| t.kind == TileKind::Show).unwrap_or(tiles.len().min(1));
+                tiles.insert(at, Tile::show(&show));
+            } else {
+                tiles.retain(|t| t.route != Route::Show(show.id.clone()));
+            }
+        }
+        if let Load::Ready(h) = &mut self.home {
+            h.your_shows.retain(|t| t.route != Route::Show(show.id.clone()));
+            if follow {
+                h.your_shows.insert(0, Tile::show(&show));
+            }
+        }
+        let api = self.api.clone();
+        let id = show.id.clone();
+        cx.spawn(async move |_, _| {
+            if let Err(e) = rt::run(async move { api.set_saved_show(&id, follow).await }).await {
+                log::warn!("follow show: {e:#}");
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Home's podcast rows: a few topics, fetched once when first needed.
+    pub fn ensure_podcast_rows(&mut self, cx: &mut Context<Self>) {
+        if self.podcast_rows.is_some() {
+            return;
+        }
+        self.podcast_rows = Some(Load::Loading);
+        let api = self.api.clone();
+        cx.spawn(async move |this, cx| {
+            let rows = rt::run(async move {
+                let hits = futures::future::join_all(
+                    PODCAST_TOPICS.iter().map(|(_, q)| api.search_shows(q, 10)),
+                )
+                .await;
+                let mut rows = Vec::new();
+                let mut err = None;
+                for ((title, _), r) in PODCAST_TOPICS.iter().zip(hits) {
+                    match r {
+                        Ok(shows) if !shows.is_empty() => {
+                            rows.push((title.to_string(), shows.iter().map(Tile::show).collect::<Vec<_>>()))
+                        }
+                        Ok(_) => {}
+                        Err(e) => err = Some(e),
+                    }
+                }
+                match (rows.is_empty(), err) {
+                    (true, Some(e)) => Err(e),
+                    _ => Ok(rows),
+                }
+            })
+            .await;
+            this.update(cx, |this, cx| {
+                this.podcast_rows = Some(rows.map_or_else(|e| Load::Failed(format!("{e:#}")), Load::Ready));
                 cx.notify();
             })
             .ok();
@@ -1340,6 +1576,16 @@ impl Root {
             }
             return;
         }
+        if let Route::Episode(id) = route {
+            match self.episodes.get(id) {
+                Some(Load::Ready(ep)) => {
+                    let title = ep.name.clone().into();
+                    self.play_tracks(vec![ep.clone()], 0, Some((route.clone(), title)), cx);
+                }
+                _ => self.ensure_loaded(route, true, cx),
+            }
+            return;
+        }
         let Some(key) = route.collection_key() else { return };
         if let Some(Load::Ready(c)) = self.collections.get(&key) {
             let tracks = c.tracks.clone();
@@ -1384,10 +1630,12 @@ impl Root {
         if play {
             crate::mark_each("track requested");
         }
-        self.playback.set_position(0, false);
+        // Episodes pick up where you left off, as in Spotify.
+        let start = track.episode.as_ref().filter(|e| !e.fully_played).map_or(0, |e| e.resume_ms);
+        self.playback.set_position(start, false);
         self.playback.playing = play;
         if let Some(engine) = self.engine() {
-            engine.load(&track.uri, play, 0);
+            engine.load(&track.uri, play, start as u32);
         }
         cx.notify();
     }
@@ -1523,6 +1771,11 @@ impl Root {
     }
 
     pub fn toggle_like(&mut self, track_id: String, cx: &mut Context<Self>) {
+        // Episodes go to Your Episodes, not Liked Songs.
+        if let Some(ep) = self.find_episode(&track_id) {
+            self.toggle_save_episode(&ep, cx);
+            return;
+        }
         let save = !self.liked_ids.contains(&track_id);
         if save {
             self.liked_ids.insert(track_id.clone());
@@ -1678,7 +1931,28 @@ impl Root {
     }
 
     pub fn is_liked(&self, track: &Track) -> bool {
-        track.id.as_ref().is_some_and(|id| self.liked_ids.contains(id))
+        let set = if track.episode.is_some() { &self.saved_episode_ids } else { &self.liked_ids };
+        track.id.as_ref().is_some_and(|id| set.contains(id))
+    }
+
+    /// The episode with this id, wherever it is shown or queued.
+    fn find_episode(&self, id: &str) -> Option<Track> {
+        let is = |t: &&Track| t.episode.is_some() && t.id.as_deref() == Some(id);
+        self.playback
+            .current()
+            .into_iter()
+            .chain(self.playback.queue.iter())
+            .chain(self.playback.user_queue.iter())
+            .chain(self.collections.values().filter_map(|c| match c {
+                Load::Ready(c) => Some(c.tracks.iter()),
+                _ => None,
+            }).flatten())
+            .chain(self.episodes.values().filter_map(|e| match e {
+                Load::Ready(t) => Some(t),
+                _ => None,
+            }))
+            .find(is)
+            .cloned()
     }
 
     /// `size_pt`: the largest size it is drawn at, so it is decoded no bigger.
@@ -1705,6 +1979,7 @@ fn build_home(
     top_artists: Vec<Artist>,
     top_tracks: Vec<Track>,
     made_for_you: &[Playlist],
+    shows: &[Show],
 ) -> HomeData {
     // Recently played albums, de-duplicated, most recent first.
     let mut seen = HashSet::new();
@@ -1742,6 +2017,7 @@ fn build_home(
         your_playlists: library.iter().filter(|t| t.kind == TileKind::Playlist).cloned().collect(),
         saved_albums: saved_albums.iter().map(Tile::album).collect(),
         made_for_you: made_for_you.iter().map(Tile::mix).collect(),
+        your_shows: shows.iter().map(Tile::show).collect(),
     }
 }
 
@@ -1780,6 +2056,26 @@ pub fn fmt_copyright(kind: &str, text: &str) -> String {
     let sym = if kind == "P" { '℗' } else { '©' };
     format!("{sym} {body}")
 }
+
+/// Podcast-style length: "1 hr 32 min", "45 min".
+pub fn fmt_episode_len(ms: u64) -> String {
+    let min = (ms + 30_000) / 60_000;
+    match (min / 60, min % 60) {
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} hr"),
+        (h, m) => format!("{h} hr {m} min"),
+    }
+}
+
+/// Home's podcast rows when you pick the Podcasts chip: (heading, search).
+const PODCAST_TOPICS: [(&str, &str); 6] = [
+    ("Popular podcasts", "podcast"),
+    ("Comedy", "comedy podcast"),
+    ("Technology", "technology podcast"),
+    ("Business", "business podcast"),
+    ("True crime", "true crime"),
+    ("News & politics", "news podcast"),
+];
 
 pub fn fmt_ms(ms: u64) -> String {
     let s = ms / 1000;
@@ -1839,6 +2135,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn episode_lengths() {
+        assert_eq!(fmt_episode_len(45 * 60_000), "45 min");
+        assert_eq!(fmt_episode_len(60 * 60_000), "1 hr");
+        assert_eq!(fmt_episode_len(92 * 60_000 + 10_000), "1 hr 32 min");
+    }
+
+    #[test]
     fn long_dates() {
         assert_eq!(fmt_date_long("2023-11-03"), "November 3, 2023");
         assert_eq!(fmt_date_long("2023-11"), "November 2023");
@@ -1862,6 +2165,7 @@ mod tests {
             album: None,
             explicit: false,
             added_at: None,
+            episode: None,
         }
     }
 
@@ -1967,6 +2271,10 @@ struct Snapshot {
     /// Added later: older snapshot files don't have it.
     #[serde(default)]
     made_for_you: Vec<Playlist>,
+    #[serde(default)]
+    shows: Vec<Show>,
+    #[serde(default)]
+    episode_count: Option<u32>,
 }
 
 impl Snapshot {

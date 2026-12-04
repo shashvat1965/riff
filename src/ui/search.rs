@@ -20,15 +20,19 @@ pub enum SearchFilter {
     Artists,
     Albums,
     Playlists,
+    Podcasts,
+    Episodes,
 }
 
 impl SearchFilter {
-    const ALL: [(SearchFilter, &'static str); 5] = [
+    const ALL: [(SearchFilter, &'static str); 7] = [
         (SearchFilter::All, "All"),
         (SearchFilter::Songs, "Songs"),
         (SearchFilter::Artists, "Artists"),
         (SearchFilter::Albums, "Albums"),
         (SearchFilter::Playlists, "Playlists"),
+        (SearchFilter::Podcasts, "Podcasts"),
+        (SearchFilter::Episodes, "Episodes"),
     ];
 }
 
@@ -277,11 +281,15 @@ impl Root {
                     && results.artists.is_empty()
                     && results.albums.is_empty()
                     && results.playlists.is_empty()
+                    && results.shows.is_empty()
+                    && results.episodes.is_empty()
             }
             SearchFilter::Songs => results.tracks.is_empty(),
             SearchFilter::Artists => results.artists.is_empty(),
             SearchFilter::Albums => results.albums.is_empty(),
             SearchFilter::Playlists => results.playlists.is_empty(),
+            SearchFilter::Podcasts => results.shows.is_empty(),
+            SearchFilter::Episodes => results.episodes.is_empty(),
         };
         if empty {
             return div()
@@ -309,6 +317,14 @@ impl Root {
             SearchFilter::Playlists => {
                 self.render_card_grid(32, results.playlists.iter().map(Tile::playlist).collect(), cx)
             }
+            SearchFilter::Podcasts => self.render_card_grid(33, results.shows.iter().map(Tile::show).collect(), cx),
+            SearchFilter::Episodes => {
+                let mut list = div().flex().flex_col().pt_2().pb_10();
+                for (i, t) in results.episodes.iter().enumerate() {
+                    list = list.child(self.render_episode_row(RowSource::SearchEpisodes, i, t, true, cx));
+                }
+                list.into_any_element()
+            }
         }
     }
 
@@ -326,7 +342,13 @@ impl Root {
         // playlist whose name matches (Daily Mix, Discover Weekly...), else the
         // first track.
         let q = self.search_query.trim().to_lowercase();
-        let top_artist = results.artists.first().filter(|a| a.name.to_lowercase().starts_with(&q)).cloned();
+        // An artist with no photo is usually a namesake upload; a matching show wins then.
+        let top_artist = results
+            .artists
+            .first()
+            .filter(|a| a.name.to_lowercase().starts_with(&q) && !a.images.is_empty())
+            .cloned();
+        let top_show = results.shows.first().filter(|s| !q.is_empty() && s.name.to_lowercase().starts_with(&q)).cloned();
         let top_mix = results
             .playlists
             .iter()
@@ -337,6 +359,14 @@ impl Root {
             let cover = self.tile_cover(&tile, px(92.), px(6.), cx);
             let route = tile.route.clone();
             top_result_card(cover, tile.title.clone(), "Artist".into())
+                .on_click(cx.listener(move |this, _, window, cx| this.navigate(route.clone(), window, cx)))
+                .into_any_element()
+        } else if let Some(sh) = top_show {
+            let tile = Tile::show(&sh);
+            let cover = self.tile_cover(&tile, px(92.), px(6.), cx);
+            let route = tile.route.clone();
+            let sub = if sh.publisher.is_empty() { "Podcast".to_string() } else { format!("Podcast • {}", sh.publisher) };
+            top_result_card(cover, tile.title.clone(), sub.into())
                 .on_click(cx.listener(move |this, _, window, cx| this.navigate(route.clone(), window, cx)))
                 .into_any_element()
         } else if let Some(p) = top_mix {
@@ -395,6 +425,8 @@ impl Root {
             ("Artists", results.artists.iter().map(Tile::artist).collect()),
             ("Albums", results.albums.iter().map(Tile::album).collect()),
             ("Playlists", results.playlists.iter().map(Tile::playlist).collect()),
+            ("Podcasts", results.shows.iter().map(Tile::show).collect()),
+            ("Episodes", results.episodes.iter().filter_map(Tile::episode).collect()),
         ];
         for (i, (title, tiles)) in sections.into_iter().enumerate() {
             if !tiles.is_empty() {

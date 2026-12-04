@@ -40,7 +40,7 @@ icons!(
     "device_phone", "device_speaker", "devices", "dots",
     "equalizer", "heart", "heart_filled", "home", "home_filled", "library", "list", "music",
     "friends", "next", "now_playing", "pause", "play", "plus", "prev", "queue", "repeat", "repeat_one",
-    "search", "shuffle", "user", "verified", "volume", "volume_low", "volume_mute",
+    "search", "shuffle", "user", "verified", "volume", "volume_low", "volume_mute", "podcast", "bookmark",
 );
 
 impl AssetSource for Assets {
