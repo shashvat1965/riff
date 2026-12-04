@@ -12,7 +12,7 @@ use super::{When, icon_button};
 use crate::api::Track;
 use crate::app::{Load, Root, Route};
 use crate::rt;
-use crate::social::{About, CreditRole, Friend, ago};
+use crate::social::{About, Credit, Friend, LyricLine, ago};
 use crate::theme;
 
 /// How often the open Friend activity panel refreshes (Spotify's app: ~1-2 min).
@@ -20,8 +20,9 @@ const FRIENDS_EVERY: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Default)]
 pub struct NpInfo {
-    pub credits: Vec<CreditRole>,
+    pub credits: Vec<Credit>,
     pub about: Option<About>,
+    pub lyrics: Vec<LyricLine>,
     pub artist_name: String,
     pub artist_id: Option<String>,
 }
@@ -87,14 +88,34 @@ impl Root {
         self.np_info.insert(id.clone(), None);
         let artist = track.artists.first().cloned();
         let social = self.social.clone();
+        let api = self.api.clone();
         let tid = id.clone();
         let fetch = rt::run(async move {
             let artist_id = artist.as_ref().and_then(|a| a.id.clone());
-            let (credits, about) = tokio::join!(social.credits(&tid), async {
-                match &artist_id {
-                    Some(a) => social.artist_about(a).await.map(Some),
-                    None => Ok(None),
-                }
+            let (credits, about, lyrics, photo) = tokio::join!(
+                social.credits(&tid),
+                async {
+                    match &artist_id {
+                        Some(a) => social.artist_about(a).await.map(Some),
+                        None => Ok(None),
+                    }
+                },
+                social.lyrics(&tid),
+                async {
+                    match &artist_id {
+                        Some(a) => api.artist_image(a).await.ok().flatten(),
+                        None => None,
+                    }
+                },
+            );
+            let about = about.map(|a| {
+                a.map(|mut a| {
+                    // The Web API photo is the one Spotify's app shows.
+                    if photo.is_some() {
+                        a.image = photo;
+                    }
+                    a
+                })
             });
             anyhow::Ok(NpInfo {
                 credits: credits.unwrap_or_else(|e| {
@@ -104,6 +125,10 @@ impl Root {
                 about: about.unwrap_or_else(|e| {
                     log::warn!("artist bio: {e:#}");
                     None
+                }),
+                lyrics: lyrics.unwrap_or_else(|e| {
+                    log::warn!("lyrics {tid}: {e:#}");
+                    Vec::new()
                 }),
                 artist_name: artist.map(|a| a.name).unwrap_or_default(),
                 artist_id,
@@ -129,6 +154,9 @@ impl Root {
     pub fn render_np_extras(&mut self, track: &Track, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some(info) = self.ensure_np_info(track, cx) else { return Vec::new() };
         let mut out = Vec::new();
+        if !info.lyrics.is_empty() {
+            out.push(self.render_lyrics_preview(&info.lyrics, cx));
+        }
         if let Some(about) = info.about.as_ref().filter(|a| !a.bio.is_empty() || a.image.is_some()) {
             let image = about.image.as_deref().and_then(|u| self.image(Some(u), 288., cx));
             let mut bio: String = about.bio.chars().take(320).collect();
@@ -185,18 +213,52 @@ impl Root {
                 .rounded_lg()
                 .bg(theme::elevated())
                 .child(div().font_weight(FontWeight::BOLD).text_base().child("Credits"));
-            for role in info.credits.iter().take(6) {
+            for (ix, c) in info.credits.iter().take(6).enumerate() {
+                let route = c.artist_uri.as_deref().and_then(route_for);
                 card = card.child(
                     div()
+                        .id(("np-credit", ix))
                         .flex()
                         .flex_col()
-                        .child(div().text_sm().child(role.names.join(", ")))
-                        .child(div().text_xs().text_color(theme::subdued()).child(role.title.clone())),
+                        .child(div().text_sm().child(c.name.clone()))
+                        .child(div().text_xs().text_color(theme::subdued()).child(c.roles.join(" • ")))
+                        .when_some(route, |d, route| {
+                            d.cursor_pointer().hover(|s| s.underline()).on_click(cx.listener(
+                                move |this, _, window, cx| this.navigate(route.clone(), window, cx),
+                            ))
+                        }),
                 );
             }
             out.push(card.into_any_element());
         }
         out
+    }
+
+    /// A few lines around the playing position, like Spotify's "Lyrics preview".
+    fn render_lyrics_preview(&mut self, lines: &[LyricLine], _cx: &mut Context<Self>) -> AnyElement {
+        let pos = self.playback.position_ms();
+        let synced = lines.iter().any(|l| l.start_ms > 0);
+        let current = if synced { lines.iter().rposition(|l| l.start_ms <= pos) } else { None };
+        let start = current.map(|c| c.saturating_sub(1)).unwrap_or(0).min(lines.len().saturating_sub(5));
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_4()
+            .rounded_lg()
+            .bg(theme::elevated())
+            .child(div().font_weight(FontWeight::BOLD).text_base().child("Lyrics preview"));
+        for (i, l) in lines.iter().enumerate().skip(start).take(5) {
+            let now = Some(i) == current;
+            card = card.child(
+                div()
+                    .text_base()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(if now { theme::text() } else { theme::subdued() })
+                    .child(l.words.clone()),
+            );
+        }
+        card.into_any_element()
     }
 
     pub fn render_friends_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -256,8 +318,8 @@ impl Root {
 
     fn friend_row(&mut self, ix: usize, f: &Friend, cx: &mut Context<Self>) -> AnyElement {
         let avatar = self.cover(f.user.image_url.as_deref(), px(40.), px(20.), true, cx);
+        let live = f.playing;
         let when = ago(f.timestamp);
-        let live = when == "now";
         let track: Option<Track> = serde_json::from_value(serde_json::json!({
             "id": f.track.uri.rsplit(':').next(),
             "uri": f.track.uri,
@@ -290,13 +352,17 @@ impl Root {
                             .justify_between()
                             .gap_2()
                             .child(div().truncate().font_weight(FontWeight::BOLD).child(f.user.name.clone()))
-                            .child(
+                            .child(if live {
+                                // Spotify marks friends playing right now with an equalizer.
+                                super::icon("equalizer", px(14.), theme::green()).into_any_element()
+                            } else {
                                 div()
                                     .flex_none()
                                     .text_xs()
-                                    .text_color(if live { theme::green() } else { theme::subdued() })
-                                    .child(SharedString::from(when)),
-                            ),
+                                    .text_color(theme::subdued())
+                                    .child(SharedString::from(when))
+                                    .into_any_element()
+                            }),
                     )
                     .child(
                         div()

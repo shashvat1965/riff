@@ -188,7 +188,9 @@ fn decode(bytes: &[u8], cap: u32) -> anyhow::Result<(RenderImage, Hsla)> {
     for p in data.chunks_exact_mut(4) {
         p.swap(0, 2);
     }
-    Ok((RenderImage::new(smallvec::smallvec![image::Frame::new(data)]), color))
+    // Drawn in one window and freed via `Window::drop_image` (see `sweep`),
+    // so the GPU copy is enough once uploaded.
+    Ok((RenderImage::new(smallvec::smallvec![image::Frame::new(data)]).release_after_upload(), color))
 }
 
 /// Average color of a downscaled image, pushed toward a saturated, mid-dark
@@ -217,3 +219,4 @@ fn average_color(img: &image::DynamicImage) -> Hsla {
     hsla.l = hsla.l.clamp(0.22, 0.42);
     hsla
 }
+

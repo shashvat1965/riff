@@ -385,6 +385,12 @@ impl Api {
         }
     }
 
+    /// The artist's photo (~640 px), for Now playing's "About the artist".
+    pub async fn artist_image(&self, id: &str) -> Result<Option<String>> {
+        let a: Artist = self.get(&format!("artists/{id}")).await?;
+        Ok(pick_image(&a.images, 600))
+    }
+
     async fn get<T: DeserializeOwned>(&self, url: &str) -> Result<T> {
         let resp = self.send(reqwest::Method::GET, url).await?;
         let bytes = resp.bytes().await?;

@@ -469,7 +469,7 @@ impl Root {
             engine_task: None,
             right_panel: true,
             friends_view: false,
-            social: std::sync::Arc::new(crate::social::Social::new(reqwest::Client::new())),
+            social: std::sync::Arc::new(crate::social::Social::new(crate::social::http_client())),
             friends: None,
             friends_at: None,
             friends_loading: false,

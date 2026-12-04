@@ -1,6 +1,6 @@
 [package]
 name = "riff"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 description = "A fast, native Spotify client for macOS, built with GPUI"
 license = "MIT"
@@ -51,3 +51,8 @@ lto = "thin"
 strip = false
 debug = "line-tables-only"
 codegen-units = 4
+
+# gpui with one patch: cover art drops its CPU pixel copy after the GPU upload
+# (see vendor/gpui/src/assets.rs, "Riff patch").
+[patch.crates-io]
+gpui = { path = "vendor/gpui" }
