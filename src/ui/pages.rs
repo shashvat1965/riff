@@ -44,9 +44,12 @@ fn grow(mut d: Div, w: f32) -> Div {
 
 // Layout constants (logical px) shared by the pages and the sticky header math.
 const BAR_H: f32 = 64.;
-const HEADER_H: f32 = 340.;
-/// Play/shuffle row under a collection header (24 + 56 + 24).
-const ACTION_H: f32 = 104.;
+/// Track table: index column, last (like/duration/more) column minimum, more slot.
+const INDEX_W: f32 = 16.;
+const LAST_MIN_W: f32 = 120.;
+const DOTS_W: f32 = 16.;
+/// The darker tone a collection header fades into (Spotify: ~0.45 lightness).
+const HEADER_SHADE: f32 = 0.45;
 const BANNER_H: f32 = 380.;
 /// Card shelves: columns at least 180 wide with 12px gutters; each card
 /// spreads 12px into the gutters, so the stride is 192 at its narrowest.
@@ -98,8 +101,78 @@ fn bar_opacity(offset: f32, start: f32) -> f32 {
     ((offset - start) / 80.).clamp(0., 1.)
 }
 
+/// Spotify's `--content-spacing`: 16px on a 600px panel up to 24px at 1024px.
+/// Collection pages use it for the side padding and the header/action-bar gaps.
+fn content_spacing(main_w: f32) -> f32 {
+    (16. + (main_w - 600.) * 8. / 424.).clamp(16., 24.)
+}
+
+/// Collection header band, cover bottom + spacing. Spotify's CSS:
+/// `height: min(30vh, fluid)` with `min-height: min-fluid-large`, where fluid
+/// runs 186→336px and min-fluid-large 216→276px over a 600→1024px panel
+/// (236px at 742, 270px at 916, as measured). 30vh is taken on a 900px window.
+fn header_height(main_w: f32) -> f32 {
+    let ramp = |from: f32, span: f32| (from + (main_w - 600.) * span / 424.).clamp(from, from + span);
+    ramp(186., 150.).min(270.).max(ramp(216., 60.))
+}
+
+/// Play/shuffle row under a collection header: spacing, 56px play, spacing.
+fn action_height(main_w: f32) -> f32 {
+    56. + 2. * content_spacing(main_w)
+}
+
+/// Spotify's header cover: 128px on a 600px panel, growing to 232px at 1024px.
+fn header_cover_size(main_w: f32) -> f32 {
+    (128. + (main_w - 600.) * 104. / 424.).clamp(128., 232.)
+}
+
+/// Spotify sizes a header title to the largest of 96/72/48px whose one-line
+/// width fits, and lets 32px wrap. `width(size)` measures the title at a size.
+fn header_title_size(avail: f32, width: impl Fn(f32) -> f32) -> f32 {
+    [96., 72., 48.].into_iter().find(|&s| width(s) <= avail).unwrap_or(32.)
+}
+
+/// One-line width of `text` in the header title font (no kerning: close enough to pick a size).
+fn title_width(text: &str, size: f32, cx: &gpui::App) -> f32 {
+    let ts = cx.text_system();
+    let font = gpui::Font { weight: FontWeight::EXTRA_BOLD, ..gpui::font(theme::FONT) };
+    let id = ts.resolve_font(&font);
+    text.chars().filter_map(|c| ts.advance(id, px(size), c).ok()).map(|a| f32::from(a.width)).sum()
+}
+
+/// "Date added" like Spotify: relative for the last four weeks, a date before.
+fn fmt_added(iso: &str, now: chrono::DateTime<chrono::Utc>) -> String {
+    let Ok(at) = chrono::DateTime::parse_from_rfc3339(iso) else {
+        return fmt_date(iso);
+    };
+    let secs = (now - at.with_timezone(&chrono::Utc)).num_seconds();
+    let ago = |n: i64, unit: &str| format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" });
+    match secs {
+        s if s < 0 => fmt_date(iso),
+        s if s < 60 => ago(s.max(1), "second"),
+        s if s < 3600 => ago(s / 60, "minute"),
+        s if s < 86_400 => ago(s / 3600, "hour"),
+        s if s < 7 * 86_400 => ago(s / 86_400, "day"),
+        s if s < 30 * 86_400 => ago(s / (7 * 86_400), "week"),
+        _ => fmt_date(iso),
+    }
+}
+
 fn songs_line(count: usize, total_ms: u64) -> String {
-    format!("{} {}, {}", count, if count == 1 { "song" } else { "songs" }, fmt_total(total_ms))
+    format!("{}, {}", songs_count(count), fmt_total(total_ms))
+}
+
+/// "3,106 songs", grouped like Spotify.
+fn songs_count(count: usize) -> String {
+    let digits = count.to_string();
+    let mut grouped = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(c);
+    }
+    format!("{grouped} {}", if count == 1 { "song" } else { "songs" })
 }
 
 pub(super) fn centered_message(title: &str, detail: Option<String>) -> AnyElement {
@@ -648,9 +721,10 @@ impl Root {
         } else {
             header_color(self.image_color(image.as_deref(), cx))
         };
-        let t = bar_opacity(offset, HEADER_H - BAR_H - 60.);
+        let header_h = header_height(self.main_w);
+        let t = bar_opacity(offset, header_h - BAR_H - 60.);
         let podcast = matches!(route, Route::Show(_) | Route::Episodes);
-        let show_table = !podcast && offset >= HEADER_H + ACTION_H - BAR_H;
+        let show_table = !podcast && offset >= header_h + action_height(self.main_w) - BAR_H;
 
         let key2 = key.clone();
         let mut page = div().relative().size_full().child(
@@ -665,14 +739,47 @@ impl Root {
             .size_full(),
         );
         if show_table {
+            // Spotify pins the column header under the bar on its raised #1f1f1f.
             page = page.child(
-                div().absolute().top(px(BAR_H)).left_0().right_0().bg(theme::surface()).child(table_header(cols)),
+                div()
+                    .absolute()
+                    .top(px(BAR_H))
+                    .left_0()
+                    .right_0()
+                    .bg(gpui::rgb(0x1f1f1f))
+                    .border_b_1()
+                    .border_color(theme::divider())
+                    .child(table_header_row(cols, content_spacing(self.main_w))),
             );
         }
         if t > 0. {
-            page = page.child(self.sticky_bar("collection-sticky-play", title, color, t, route.clone(), cx));
+            page = page.child(self.collection_sticky_bar(title, darken(color, HEADER_SHADE), t, route.clone(), cx));
         }
         page.into_any_element()
+    }
+
+    /// The bar that fades in once a collection's header scrolls away: Spotify
+    /// fills it with the header's darker tone, a 48px play 16px in, title 8px on.
+    fn collection_sticky_bar(&self, title: SharedString, color: Hsla, t: f32, route: Route, cx: &mut Context<Self>) -> AnyElement {
+        let playing = self.playback.is_current_context(&route) && self.playback.playing;
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .h(px(BAR_H))
+            .px_4()
+            .flex()
+            .items_center()
+            .gap_2()
+            .bg(color)
+            .opacity(t)
+            .child(
+                big_play("collection-sticky-play", px(48.), playing)
+                    .on_click(cx.listener(move |this, _, _, cx| this.play_route(&route, cx))),
+            )
+            .child(div().min_w_0().truncate().text_2xl().font_weight(FontWeight::BOLD).child(title))
+            .into_any_element()
     }
 
     fn render_collection_item(&mut self, key: &str, ix: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -706,25 +813,44 @@ impl Root {
         artist: Option<(String, String)>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut lines = div().flex().flex_col().gap(px(2.)).text_color(theme::subdued());
+        // Release date 14px, copyright lines 12px, flush with the page edge (not the rows).
+        let mut lines = div().flex().flex_col().text_color(theme::subdued());
         for (i, line) in footer.iter().enumerate() {
-            lines = lines.child(div().text_size(if i == 0 { px(14.) } else { px(11.) }).child(line.clone()));
+            lines = lines.child(div().text_size(if i == 0 { px(14.) } else { px(12.) }).child(line.clone()));
         }
         let more = match (more_by.is_empty(), artist) {
             (false, Some((id, name))) => {
-                let show_all = (more_by.len() > cards_that_fit(self.main_w)).then(|| Route::Section(format!("disco:{id}")));
-                Some(self.render_card_row(300, &format!("More by {name}"), &more_by, show_all, cx))
+                // Spotify's album shelf links "See discography" (not "Show all"), always.
+                let disco = Route::Section(format!("disco:{id}"));
+                let header = div()
+                    .flex()
+                    .items_end()
+                    .justify_between()
+                    .child(div().text_2xl().font_weight(FontWeight::BOLD).child(format!("More by {name}")))
+                    .child(
+                        div()
+                            .id("see-discography")
+                            .cursor_pointer()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::subdued())
+                            .hover(|s| s.text_color(theme::text()).underline())
+                            .child("See discography")
+                            .on_click(cx.listener(move |this, _, window, cx| this.navigate(disco.clone(), window, cx))),
+                    );
+                let row = self.card_row_el(300, &more_by, cx);
+                Some(div().flex().flex_col().gap_2().child(header).child(row).into_any_element())
             }
             _ => None,
         };
         div()
             .flex()
             .flex_col()
-            .gap_8()
-            .px_6()
-            .pt_6()
+            .gap(px(64.))
+            .px(px(content_spacing(self.main_w)))
+            .pt_8()
             .pb_10()
-            .child(div().px_4().child(lines))
+            .child(lines)
             .when(more.is_some(), |d| d.child(more.unwrap_or_else(|| div().into_any_element())))
             .into_any_element()
     }
@@ -739,13 +865,24 @@ impl Root {
         let description = c.description.clone();
         let image = c.image.clone();
         let count = c.tracks.len();
-        let songs = songs_line(count, c.total_ms());
+        // Spotify leaves the running time off Liked Songs.
+        let songs = if c.route == Route::Liked { songs_count(count) } else { songs_line(count, c.total_ms()) };
         let owner_line = c.owner_line.clone();
         let album_artist = c.album_artist.clone();
         let avatar_url = c.avatar.clone();
         let year = c.year.clone();
         let liked = route == Route::Liked;
         let show = c.show.clone();
+        let save_tile = Tile {
+            title: title.clone(),
+            subtitle: match (&route, &album_artist) {
+                (Route::Album(_), Some((_, artist))) => format!("Album • {artist}").into(),
+                _ => format!("Playlist • {}", owner_line.split(" • ").next().unwrap_or("")).into(),
+            },
+            image: image.clone(),
+            route: route.clone(),
+            kind: if matches!(route, Route::Album(_)) { TileKind::Album } else { TileKind::Playlist },
+        };
         let podcast = matches!(route, Route::Show(_) | Route::Episodes);
         let episodes_page = route == Route::Episodes;
         let color = if episodes_page {
@@ -755,41 +892,49 @@ impl Root {
         } else {
             header_color(self.image_color(image.as_deref(), cx))
         };
-        let cover_sz = if self.main_w < 640. { 160. } else { 232. };
+        let cover_sz = header_cover_size(self.main_w);
+        // Spotify: cover radius 4, shadow 0 4px 60px rgba(0,0,0,.5).
+        let shadow = vec![gpui::BoxShadow {
+            color: with_alpha(gpui::black().into(), 0.5),
+            offset: gpui::point(px(0.), px(4.)),
+            blur_radius: px(60.),
+            spread_radius: px(0.),
+        }];
         let cover = if episodes_page {
-            super::podcast::episodes_cover(px(cover_sz), px(6.)).shadow_2xl().into_any_element()
+            super::podcast::episodes_cover(px(cover_sz), px(4.)).shadow(shadow).into_any_element()
         } else if liked {
-            super::liked_cover(px(cover_sz), px(6.)).shadow_2xl().into_any_element()
+            super::liked_cover(px(cover_sz), px(4.)).shadow(shadow).into_any_element()
         } else {
             div()
-                .shadow_2xl()
-                .child(self.cover(image.as_deref(), px(cover_sz), px(6.), false, cx))
+                .rounded(px(4.))
+                .shadow(shadow)
+                .child(self.cover(image.as_deref(), px(cover_sz), px(4.), false, cx))
                 .into_any_element()
         };
-        let avail = (self.main_w - 48. - cover_sz - 24. - 24.).max(120.);
-        let chars = title.chars().count().max(1) as f32;
-        // Heavy 900 weight averages ~0.56em per glyph; fit one line, floor at 32px.
-        let title_size = px((avail / (chars * 0.62)).clamp(32., 96.));
+        let sp = content_spacing(self.main_w);
+        let avail = (self.main_w - 2. * sp - cover_sz - sp).max(120.);
+        let title_size = px(header_title_size(avail, |size| title_width(&title, size, cx)));
         let playing = self.playback.is_current_context(&route) && self.playback.playing;
         let play_route = route.clone();
+        let dim = gpui::rgba(0xffffffb3);
+        let dot = || div().mx_1().child("•");
 
         // Albums: avatar + artist link • year • N songs, X min. Others: owner • N songs, X min.
         let meta = if let Some((artist_id, artist_name)) = album_artist {
             let avatar = self.cover(avatar_url.as_deref(), px(24.), px(12.), true, cx);
             let artist_route = Route::Artist(artist_id);
-            let rest = match year {
-                Some(y) => format!(" • {y} • {songs}"),
-                None => format!(" • {songs}"),
-            };
+            let mut rest = div().flex().text_color(dim);
+            if let Some(y) = year {
+                rest = rest.child(dot()).child(y);
+            }
+            rest = rest.child(dot()).child(songs.clone());
             div()
                 .flex()
                 .items_center()
-                .gap_1()
                 .min_w_0()
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_sm()
-                .font_weight(FontWeight::MEDIUM)
                 .child(div().mr_1().flex_none().child(avatar))
                 .child(
                     div()
@@ -802,45 +947,48 @@ impl Root {
                             this.navigate(artist_route.clone(), window, cx)
                         })),
                 )
-                .child(div().child(rest))
+                .child(rest)
         } else if show.is_some() {
             // A show: just the publisher, large and bold, as in Spotify.
             div().min_w_0().truncate().text_2xl().font_weight(FontWeight::BOLD).child(owner_line.clone())
         } else if episodes_page {
-            div()
-                .min_w_0()
-                .truncate()
-                .text_sm()
-                .font_weight(FontWeight::MEDIUM)
-                .child(format!("{owner_line} • {count} episodes"))
+            div().min_w_0().truncate().text_sm().child(format!("{owner_line} • {count} episodes"))
         } else {
-            div()
+            // Owner in bold, then saves and the song count (all white on playlists).
+            let mut parts = owner_line.split(" • ");
+            let owner = parts.next().unwrap_or("").to_string();
+            let mut line = div()
                 .flex()
                 .items_center()
                 .min_w_0()
-                .truncate()
+                .overflow_hidden()
+                .whitespace_nowrap()
                 .text_sm()
-                .font_weight(FontWeight::MEDIUM)
-                .child(format!("{owner_line} • {songs}"))
+                .child(div().font_weight(FontWeight::BOLD).child(owner));
+            for part in parts {
+                line = line.child(dot()).child(part.to_string());
+            }
+            line.child(dot()).child(songs.clone())
         };
         let following_show = show.as_ref().is_some_and(|s| self.follows_show(&s.id));
+        // Spotify hides "Save to Your Library" on Liked Songs and your own playlists.
+        let own = matches!(route, Route::Playlist(_)) && owner_line.split(" • ").next() == Some(self.me_name().as_ref());
+        let can_save = matches!(route, Route::Album(_) | Route::Playlist(_)) && !own;
+        let saved = can_save && self.in_library(&route);
+        let shade = darken(color, HEADER_SHADE);
 
         div()
             .flex()
             .flex_col()
             .child(
                 div()
-                    .h(px(HEADER_H))
+                    .h(px(header_height(self.main_w)))
                     .flex()
                     .items_end()
-                    .gap_6()
-                    .px_6()
-                    .pb_6()
-                    .bg(linear_gradient(
-                        180.,
-                        linear_color_stop(color, 0.),
-                        linear_color_stop(darken(color, 0.6), 1.),
-                    ))
+                    .gap(px(sp))
+                    .px(px(sp))
+                    .pb(px(sp))
+                    .bg(linear_gradient(180., linear_color_stop(color, 0.), linear_color_stop(shade, 1.)))
                     .child(cover)
                     .child(
                         div()
@@ -848,49 +996,60 @@ impl Root {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap_2()
-                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(kind_label))
+                            .child(div().text_sm().child(kind_label))
                             .child(
                                 div()
                                     .text_size(title_size)
-                                    .line_height(title_size * 1.1)
-                                    .font_weight(FontWeight::BLACK)
+                                    .line_height(title_size * 1.2)
+                                    .font_weight(FontWeight::EXTRA_BOLD)
                                     .line_clamp(2)
                                     .child(title),
                             )
                             .when(description.is_some(), |d| {
                                 d.child(
                                     div()
+                                        .mt_2()
                                         .text_sm()
-                                        .text_color(gpui::rgba(0xffffffb3))
+                                        .text_color(dim)
                                         .line_clamp(2)
                                         .child(description.unwrap_or_default()),
                                 )
                             })
-                            .child(meta),
+                            .child(div().mt_2().child(meta)),
                     ),
             )
             .child(
                 div()
                     .bg(linear_gradient(
                         180.,
-                        linear_color_stop(with_alpha(darken(color, 0.6), 0.6), 0.),
+                        linear_color_stop(with_alpha(shade, 0.7), 0.),
                         linear_color_stop(theme::surface(), 1.),
                     ))
                     .child(
                         div()
-                            .h(px(ACTION_H))
+                            .h(px(action_height(self.main_w)))
                             .flex()
                             .items_center()
-                            .gap_6()
-                            .px_6()
+                            .gap(px(sp))
+                            .px(px(sp))
                             .child(big_play("collection-play", px(56.), playing).on_click(cx.listener(
                                 move |this, _, _, cx| this.play_route(&play_route, cx),
                             )))
                             .when(!podcast, |d| {
                                 d.child(
-                                    icon_button("collection-shuffle", "shuffle", px(28.), self.playback.shuffle)
+                                    action_icon("collection-shuffle", "shuffle", self.playback.shuffle)
                                         .on_click(cx.listener(|this, _, _, cx| this.toggle_shuffle(cx))),
+                                )
+                            })
+                            .when(can_save, |d| {
+                                let tile = save_tile.clone();
+                                d.child(
+                                    action_icon(
+                                        "collection-save",
+                                        if saved { "check_circle" } else { "plus_circle" },
+                                        saved,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_in_library(tile.clone(), cx))),
                                 )
                             })
                             .when_some(show.clone(), |d, show| {
@@ -902,14 +1061,12 @@ impl Root {
                                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_follow_show(show.clone(), cx))),
                                 )
                             })
-                            .child(
-                                icon_button("collection-more", "dots", px(28.), false).on_click(cx.listener({
-                                    let route = route.clone();
-                                    move |this, ev: &gpui::ClickEvent, _, cx| {
-                                        this.toggle_popup(PopupKind::Collection(route.clone()), ev.position(), cx)
-                                    }
-                                })),
-                            ),
+                            .child(action_icon("collection-more", "dots", false).on_click(cx.listener({
+                                let route = route.clone();
+                                move |this, ev: &gpui::ClickEvent, _, cx| {
+                                    this.toggle_popup(PopupKind::Collection(route.clone()), ev.position(), cx)
+                                }
+                            }))),
                     )
                     .when_else(
                         podcast,
@@ -923,7 +1080,7 @@ impl Root {
                                     .child(if episodes_page { "" } else { "All Episodes" }),
                             )
                         },
-                        |d| d.child(table_header(cols)),
+                        |d| d.child(table_header_pad(cols, sp)),
                     ),
             )
             .into_any_element()
@@ -946,7 +1103,7 @@ impl Root {
         let title_color = if current { theme::green() } else { theme::text() };
         let album = track.album.as_ref().map(|a| a.name.clone()).unwrap_or_default();
         let album_route = track.album.as_ref().and_then(|a| a.id.clone()).map(Route::Album);
-        let added = track.added_at.as_deref().map(fmt_date).unwrap_or_default();
+        let added = track.added_at.as_deref().map(|d| fmt_added(d, chrono::Utc::now())).unwrap_or_default();
         let artists = track.artists.clone();
         let id_prefix: SharedString = match &source {
             RowSource::Collection(k) => format!("row-{k}").into(),
@@ -960,12 +1117,23 @@ impl Root {
             },
             _ => None,
         };
+        // Collection pages follow Spotify's fluid page padding; search and the
+        // artist page keep their own 24px.
+        let row_margin = match &source {
+            RowSource::Collection(_) => content_spacing(self.main_w),
+            _ => 24.,
+        };
         let src_dbl = source.clone();
         let src_btn = source.clone();
         let track_id = track.id.clone();
         let menu_track = track.clone();
 
-        let mut artist_line = div().truncate().text_sm().text_color(theme::subdued()).flex().gap_0();
+        let hkey: SharedString = format!("{id_prefix}-{ix}").into();
+        let ht = self.hover_t(&hkey);
+        // Secondary text turns white while the row is hovered, as in Spotify. Text
+        // colour is fixed at layout, so this follows the hover state, not group_hover.
+        let secondary = if ht > 0.5 { theme::text() } else { theme::subdued() };
+        let mut artist_line = div().truncate().text_sm().text_color(secondary).flex().gap_0();
         for (i, a) in artists.iter().enumerate() {
             if i > 0 {
                 artist_line = artist_line.child(", ");
@@ -986,26 +1154,24 @@ impl Root {
             );
         }
 
-        let hkey: SharedString = format!("{id_prefix}-{ix}").into();
-        let ht = self.hover_t(&hkey);
         div()
             .id((id_prefix.clone(), ix))
             .on_hover(self.on_hover_fade(hkey, cx))
             .group("track-row")
             .h(px(56.))
-            .mx_6()
+            .mx(px(row_margin))
             .px_4()
             .flex()
             .items_center()
             .gap_4()
-            .rounded_md()
+            .rounded(px(4.))
             .bg(super::fade(theme::row_hover(), ht))
             .child(
                 div()
-                    .w(px(24.))
+                    .w(px(INDEX_W))
                     .flex_none()
                     .flex()
-                    .justify_end()
+                    .justify_center()
                     .text_base()
                     .text_color(if current { theme::green() } else { theme::subdued() })
                     .child(
@@ -1024,7 +1190,7 @@ impl Root {
                             .opacity(0.)
                             .group_hover("track-row", |s| s.opacity(1.))
                             .cursor_pointer()
-                            .child(icon(if playing { "pause" } else { "play" }, px(14.), theme::text()))
+                            .child(icon(if playing { "pause" } else { "play" }, px(16.), theme::text()))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 if playing {
@@ -1036,10 +1202,10 @@ impl Root {
                     ),
             )
             .child(
-                grow(div(), 6.)
+                grow(div(), 4.)
                     .flex_basis(px(0.))
                     .flex_shrink()
-                    .min_w_0()
+                    .min_w(px(120.))
                     .overflow_hidden()
                     .flex()
                     .items_center()
@@ -1073,11 +1239,15 @@ impl Root {
                                         d.child(
                                             div()
                                                 .flex_none()
-                                                .px(px(4.))
-                                                .rounded(px(2.))
-                                                .bg(theme::subdued())
-                                                .text_color(gpui::black())
-                                                .text_size(px(9.))
+                                                .size(px(16.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                // Spotify's current badge: 16px, faint white fill, white "E".
+                                                .rounded(px(4.))
+                                                .bg(gpui::rgba(0xffffff1a))
+                                                .text_color(theme::text())
+                                                .text_size(px(12.))
                                                 .font_weight(FontWeight::BOLD)
                                                 .child("E"),
                                         )
@@ -1088,12 +1258,13 @@ impl Root {
             )
             .when(cols.album, |d| {
                 d.child(
-                    grow(div(), 4.)
+                    grow(div(), 2.)
                         .id((SharedString::from(format!("{id_prefix}-album")), ix))
                         .flex_basis(px(0.))
-                        .min_w_0()
+                        .min_w(px(120.))
                         .truncate()
-                        .text_color(theme::subdued())
+                        .text_sm()
+                        .text_color(secondary)
                         .hover(|s| s.text_color(theme::text()).underline())
                         .child(album.clone())
                         .when(album_route.is_some(), |d| {
@@ -1107,10 +1278,11 @@ impl Root {
             })
             .when(cols.added, |d| {
                 d.child(
-                    div()
-                        .w(px(140.))
-                        .flex_none()
+                    grow(div(), 2.)
+                        .flex_basis(px(0.))
+                        .min_w(px(120.))
                         .truncate()
+                        .text_sm()
                         .text_color(theme::subdued())
                         .child(added.clone()),
                 )
@@ -1127,22 +1299,24 @@ impl Root {
                         .child(plays),
                 )
             })
+            // Spotify's last column: [add/liked 16] 12 [duration] 12 [more 16], min 120px.
             .child(
-                div()
-                    .w(px(96.))
-                    .flex_none()
+                grow(div(), 1.)
+                    .flex_basis(px(0.))
+                    .min_w(px(LAST_MIN_W))
                     .flex()
                     .items_center()
                     .justify_end()
-                    .gap_4()
                     .child(
                         div()
                             .id((SharedString::from(format!("{id_prefix}-like")), ix))
+                            .flex_none()
+                            .mr(px(12.))
                             .opacity(if liked { 1. } else { 0. })
                             .group_hover("track-row", |s| s.opacity(1.))
                             .cursor_pointer()
                             .child(icon(
-                                if liked { "check_circle" } else { "heart" },
+                                if liked { "check_circle" } else { "plus_circle" },
                                 px(16.),
                                 if liked { theme::green() } else { theme::subdued() },
                             ))
@@ -1156,10 +1330,29 @@ impl Root {
                     )
                     .child(
                         div()
-                            .w(px(40.))
+                            .flex_none()
+                            .min_w(px(40.))
                             .text_right()
+                            .text_sm()
                             .text_color(theme::subdued())
                             .child(fmt_ms(track.duration_ms)),
+                    )
+                    .child(
+                        div()
+                            .id((SharedString::from(format!("{id_prefix}-more")), ix))
+                            .flex_none()
+                            .ml(px(12.))
+                            .opacity(0.)
+                            .group_hover("track-row", |s| s.opacity(1.))
+                            .cursor_pointer()
+                            .child(icon("dots", px(DOTS_W), theme::text()))
+                            .on_click({
+                                let t = track.clone();
+                                cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_menu(t.clone(), ev.position(), cx)
+                                })
+                            }),
                     ),
             )
             .on_mouse_down(gpui::MouseButton::Right, Root::menu_handler(menu_track, cx))
@@ -2067,33 +2260,67 @@ impl Root {
     }
 }
 
+/// Track table header (Spotify: 36px, 14px gray labels, 1px divider, 14px gap
+/// before the first row). Columns line up with `render_track_row`.
 pub(super) fn table_header(cols: RowCols) -> AnyElement {
+    table_header_pad(cols, 24.)
+}
+
+/// `table_header` with the rows' side margin.
+fn table_header_pad(cols: RowCols, margin: f32) -> AnyElement {
+    div()
+        .mb(px(14.))
+        .child(div().mx(px(margin)).border_b_1().border_color(theme::divider()).child(table_header_row(cols, 0.)))
+        .into_any_element()
+}
+
+/// The bare header row, also pinned under the sticky bar.
+fn table_header_row(cols: RowCols, margin: f32) -> AnyElement {
     div()
         .h(px(36.))
-        .mx_6()
+        .mx(px(margin))
         .px_4()
-        .mb_2()
         .flex()
         .items_center()
         .gap_4()
-        .border_b_1()
-        .border_color(theme::divider())
         .text_sm()
         .text_color(theme::subdued())
-        .child(div().w(px(24.)).flex_none().flex().justify_end().child("#"))
-        .child(grow(div(), 6.).flex_basis(px(0.)).flex_shrink().min_w_0().child(if cols.cover { "Title" } else { "Title" }))
-        .when(cols.album, |d| d.child(grow(div(), 4.).flex_basis(px(0.)).min_w_0().child("Album")))
-        .when(cols.added, |d| d.child(div().w(px(140.)).flex_none().child("Date added")))
+        .child(div().w(px(INDEX_W)).flex_none().flex().justify_center().text_base().child("#"))
+        .child(grow(div(), 4.).flex_basis(px(0.)).min_w(px(120.)).child("Title"))
+        .when(cols.album, |d| d.child(grow(div(), 2.).flex_basis(px(0.)).min_w(px(120.)).child("Album")))
+        .when(cols.added, |d| d.child(grow(div(), 2.).flex_basis(px(0.)).min_w(px(120.)).child("Date added")))
         .child(
-            div()
-                .w(px(96.))
-                .flex_none()
+            grow(div(), 1.)
+                .flex_basis(px(0.))
+                .min_w(px(LAST_MIN_W))
                 .flex()
                 .justify_end()
-                .pr(px(8.))
-                .child(icon("clock", px(16.), theme::subdued())),
+                // The clock sits over the duration: past the 16px "more" slot and its 12px gap.
+                // A child margin, not padding: padding would count toward the flex basis
+                // and widen this column past the rows' one.
+                .child(div().mr(px(DOTS_W + 12. + 4.)).child(icon("clock", px(16.), theme::subdued()))),
         )
         .into_any_element()
+}
+
+/// Spotify's 32px action-bar icons: gray, white on hover, green when on.
+fn action_icon(id: &'static str, name: &str, active: bool) -> Stateful<Div> {
+    let color = if active { theme::green() } else { theme::subdued() };
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(32.))
+        .cursor_pointer()
+        .child(
+            gpui::svg()
+                .path(SharedString::from(format!("icons/{name}.svg")))
+                .size(px(32.))
+                .text_color(color)
+                .hover(|s| s.text_color(if active { theme::green_hover() } else { theme::text() })),
+        )
 }
 
 #[cfg(test)]
@@ -2144,8 +2371,51 @@ mod tests {
     }
 
     #[test]
+    fn fluid_spacing_and_header() {
+        assert_eq!(content_spacing(500.), 16.);
+        assert!((content_spacing(742.) - 18.68).abs() < 0.01);
+        assert_eq!(content_spacing(1200.), 24.);
+        assert!((header_height(742.) - 236.2).abs() < 0.1);
+        assert_eq!(header_height(916.), 270.);
+        assert_eq!(header_height(400.), 216.);
+        assert_eq!(header_height(1400.), 276.);
+        assert!((action_height(916.) - 99.92).abs() < 0.01);
+    }
+
+    #[test]
+    fn header_cover_scales_with_panel() {
+        assert_eq!(header_cover_size(500.), 128.);
+        assert!((header_cover_size(916.) - 205.5).abs() < 0.1);
+        assert_eq!(header_cover_size(1024.), 232.);
+        assert_eq!(header_cover_size(1600.), 232.);
+    }
+
+    #[test]
+    fn header_title_picks_largest_fit() {
+        let w = |chars: f32| move |size: f32| chars * size * 0.55;
+        assert_eq!(header_title_size(868., w(16.)), 96.);
+        assert_eq!(header_title_size(641., w(16.)), 72.);
+        assert_eq!(header_title_size(515., w(16.)), 48.);
+        assert_eq!(header_title_size(515., w(60.)), 32.);
+    }
+
+    #[test]
+    fn date_added_relative_then_absolute() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-04T12:00:00Z").unwrap().with_timezone(&chrono::Utc);
+        assert_eq!(fmt_added("2026-12-04T11:59:30Z", now), "30 seconds ago");
+        assert_eq!(fmt_added("2026-12-04T11:00:00Z", now), "1 hour ago");
+        assert_eq!(fmt_added("2026-12-01T12:00:00Z", now), "3 days ago");
+        assert_eq!(fmt_added("2026-11-06T12:00:00Z", now), "4 weeks ago");
+        assert_eq!(fmt_added("2026-10-01T12:00:00Z", now), "Oct 1, 2026");
+        assert_eq!(fmt_added("2020-04-10", now), "Apr 10, 2020");
+    }
+
+    #[test]
     fn songs_pluralise() {
         assert!(songs_line(1, 61_000).starts_with("1 song,"));
         assert!(songs_line(12, 3_600_000).starts_with("12 songs, 1 hr"));
+        assert_eq!(songs_count(3106), "3,106 songs");
+        assert_eq!(songs_count(1_234_567), "1,234,567 songs");
+        assert_eq!(songs_count(999), "999 songs");
     }
 }

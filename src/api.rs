@@ -1045,6 +1045,18 @@ impl Api {
         Ok(())
     }
 
+    pub async fn set_saved_album(&self, id: &str, saved: bool) -> Result<()> {
+        let method = if saved { reqwest::Method::PUT } else { reqwest::Method::DELETE };
+        self.send(method, &format!("me/albums?ids={id}")).await?;
+        Ok(())
+    }
+
+    pub async fn set_followed_playlist(&self, id: &str, follow: bool) -> Result<()> {
+        let method = if follow { reqwest::Method::PUT } else { reqwest::Method::DELETE };
+        self.send(method, &format!("playlists/{id}/followers")).await?;
+        Ok(())
+    }
+
     pub async fn set_saved_episode(&self, id: &str, saved: bool) -> Result<()> {
         let method = if saved { reqwest::Method::PUT } else { reqwest::Method::DELETE };
         self.send(method, &format!("me/episodes?ids={id}")).await?;

@@ -1422,6 +1422,40 @@ impl Root {
         matches!(&self.library, Load::Ready(tiles) if tiles.iter().any(|t| t.route == Route::Show(id.to_string())))
     }
 
+    /// Whether an album or playlist is in Your Library.
+    pub fn in_library(&self, route: &Route) -> bool {
+        matches!(&self.library, Load::Ready(tiles) if tiles.iter().any(|t| &t.route == route))
+    }
+
+    /// Save / remove an album or playlist: updates Your Library at once, then Spotify.
+    pub fn toggle_in_library(&mut self, tile: Tile, cx: &mut Context<Self>) {
+        let save = !self.in_library(&tile.route);
+        if let Load::Ready(tiles) = &mut self.library {
+            if save {
+                tiles.insert(tiles.len().min(1), tile.clone());
+            } else {
+                tiles.retain(|t| t.route != tile.route);
+            }
+        }
+        let api = self.api.clone();
+        let route = tile.route.clone();
+        cx.spawn(async move |_, _| {
+            let res = rt::run(async move {
+                match route {
+                    Route::Album(id) => api.set_saved_album(&id, save).await,
+                    Route::Playlist(id) => api.set_followed_playlist(&id, save).await,
+                    _ => Ok(()),
+                }
+            })
+            .await;
+            if let Err(e) = res {
+                log::warn!("save to library: {e:#}");
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
     /// Follow / unfollow a show: updates Your Library at once, then Spotify.
     pub fn toggle_follow_show(&mut self, show: Show, cx: &mut Context<Self>) {
         let follow = !self.follows_show(&show.id);
@@ -1502,7 +1536,7 @@ impl Root {
                 let owner = p.owner.display_name.clone().unwrap_or(p.owner.id.clone());
                 let mut owner_line = owner;
                 if let Some(f) = p.followers.as_ref().and_then(|f| f.total).filter(|f| *f > 0) {
-                    owner_line.push_str(&format!(" • {} saves", fmt_count(f as u64)));
+                    owner_line.push_str(&format!(" • {} {}", fmt_count(f as u64), if f == 1 { "save" } else { "saves" }));
                 }
                 let desc = p
                     .description
@@ -1576,12 +1610,25 @@ impl Root {
     /// Artist avatar + "More by" row for an album page; failures are ignored.
     fn load_album_extras(&mut self, key: String, album_id: String, artist_id: String, cx: &mut Context<Self>) {
         let api = self.api.clone();
+        let social = self.social.clone();
         cx.spawn(async move |this, cx| {
             let res = rt::run({
                 let artist_id = artist_id.clone();
                 async move {
-                    let (info, albums) = tokio::join!(api.artist_info(&artist_id), api.artist_albums(&artist_id, 50));
-                    anyhow::Ok((info.ok(), albums.unwrap_or_default()))
+                    // Spotify's own API first, like the artist page: the Web API's
+                    // artist albums call fails for this app.
+                    match crate::pathfinder::artist_overview(&social, &artist_id).await {
+                        Ok(o) => anyhow::Ok((Some(o.artist), o.albums)),
+                        Err(e) => {
+                            log::warn!("album extras via pathfinder: {e:#}; using the Web API");
+                            let (info, albums) =
+                                tokio::join!(api.artist_info(&artist_id), api.artist_albums(&artist_id, 10));
+                            if let Err(e) = &albums {
+                                log::warn!("album extras: artist albums: {e:#}");
+                            }
+                            anyhow::Ok((info.ok(), albums.unwrap_or_default()))
+                        }
+                    }
                 }
             })
             .await;
@@ -1593,8 +1640,15 @@ impl Root {
                         .iter()
                         .filter(|a| a.id != album_id)
                         .take(20)
-                        .map(Tile::album)
+                        // Spotify's "More by" cards show just the year under the title.
+                        .map(|a| Tile {
+                            subtitle: a.release_date.as_deref().map(|d| d.get(..4).unwrap_or(d)).unwrap_or("").to_string().into(),
+                            ..Tile::album(a)
+                        })
                         .collect();
+                    // The list caches item heights: re-measure the footer now the shelf is in.
+                    let n = c.tracks.len();
+                    c.list.splice(n + 1..n + 2, 1);
                 }
                 cx.notify();
             })
