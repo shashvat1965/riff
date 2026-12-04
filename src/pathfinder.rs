@@ -333,7 +333,11 @@ pub fn track(t: &Value) -> Option<Track> {
         "id": id_of(&uri),
         "uri": uri,
         "name": text(t, "/name")?,
-        "duration_ms": at(t, "/duration/totalMilliseconds").as_u64().unwrap_or(0),
+        // `duration` in search and artist pages, `trackDuration` in playlists.
+        "duration_ms": at(t, "/duration/totalMilliseconds")
+            .as_u64()
+            .or_else(|| at(t, "/trackDuration/totalMilliseconds").as_u64())
+            .unwrap_or(0),
         "artists": artist_refs(at(t, "/artists")),
         "album": album.get("uri").and_then(|u| u.as_str()).map(|u| json!({
             "id": id_of(u),
@@ -540,6 +544,63 @@ pub async fn playlist_owner_avatar(social: &Social, id: &str) -> Result<Option<S
 
 fn parse_owner_avatar(data: &Value) -> Option<String> {
     crate::api::pick_image(&sources(at(data, "/playlistV2/ownerV2/data/avatar")), 64)
+}
+
+/// Rows per fetchPlaylist page (the web player asks for 25; 100 is accepted).
+const PLAYLIST_PAGE: u64 = 100;
+
+/// A playlist's header and every track from Spotify's own API. The Web API
+/// returns no tracks for Spotify-made playlists (Today's Top Hits and the
+/// like) for third-party apps, but the web player still reads them this way.
+pub async fn playlist_full(social: &Social, id: &str, cap: u64) -> Result<(Playlist, Vec<Track>)> {
+    use futures::StreamExt as _;
+    let page = |offset: u64| {
+        query(
+            social,
+            "fetchPlaylist",
+            json!({
+                "uri": format!("spotify:playlist:{id}"), "offset": offset, "limit": PLAYLIST_PAGE,
+                "enableWatchFeedEntrypoint": false, "includeEpisodeContentRatingsV2": false,
+            }),
+        )
+    };
+    let first = page(0).await?;
+    let pl = at(&first, "/playlistV2");
+    let total = at(pl, "/content/totalCount").as_u64().unwrap_or(0).min(cap);
+    let mut playlist = playlist_header(pl).ok_or_else(|| anyhow!("playlist {id} not found"))?;
+    playlist.tracks = Some(crate::api::Count { total: Some(total as u32) });
+    let mut tracks = playlist_rows(pl);
+    let offsets: Vec<u64> = (PLAYLIST_PAGE..total).step_by(PLAYLIST_PAGE as usize).collect();
+    let pages: Vec<Result<Value>> = futures::stream::iter(offsets).map(page).buffered(4).collect().await;
+    for p in pages {
+        tracks.extend(playlist_rows(at(&p?, "/playlistV2")));
+    }
+    Ok((playlist, tracks))
+}
+
+/// fetchPlaylist's header: name, cover, owner, saves.
+fn playlist_header(pl: &Value) -> Option<Playlist> {
+    let mut p = playlist(pl)?;
+    p.followers = at(pl, "/followers").as_u64().map(|f| crate::api::Count { total: Some(f as u32) });
+    Some(p)
+}
+
+/// The tracks (and episodes) of one fetchPlaylist page, with when each was
+/// added. Rows Spotify can't resolve (local files, removed tracks) are skipped.
+fn playlist_rows(pl: &Value) -> Vec<Track> {
+    items(at(pl, "/content"))
+        .iter()
+        .filter_map(|row| {
+            let item = at(row, "/itemV2");
+            let mut t = match text(item, "/data/__typename").as_deref() {
+                Some("Track") => track(item)?,
+                Some("Episode") => episode(item)?,
+                _ => return None,
+            };
+            t.added_at = text(row, "/addedAt/isoString");
+            Some(t)
+        })
+        .collect()
 }
 
 pub async fn artist_overview(social: &Social, id: &str) -> Result<ArtistOverview> {
@@ -858,6 +919,24 @@ pub async fn browse_page(social: &Social, uri: &str) -> Result<BrowsePage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_playlist_tracks() {
+        let base = crate::heal::baseline("fetchPlaylist").unwrap();
+        let pl = at(&base.data, "/playlistV2");
+        let rows = playlist_rows(pl);
+        assert_eq!(rows.len(), 1);
+        let t = &rows[0];
+        assert_eq!(t.name, "Api");
+        assert_eq!(t.id.as_deref(), Some("4rzfv0JLZfVhOhbSQ8o5jZ"));
+        assert_eq!(t.duration_ms, 376_000);
+        assert_eq!(t.artists[0].name, "Odiseo");
+        assert_eq!(t.album.as_ref().map(|a| a.name.as_str()), Some("Progressive Psy Trance Picks Vol.8"));
+        assert_eq!(t.added_at.as_deref(), Some("2015-01-15T12:39:22Z"));
+        let p = playlist_header(pl).unwrap();
+        assert_eq!(p.id, "3cEYpjA9oz9GiPac4AsH4n");
+        assert_eq!(p.followers.and_then(|f| f.total), Some(1457));
+    }
 
     #[test]
     fn reads_the_playlist_owner_avatar() {

@@ -1346,12 +1346,13 @@ impl Root {
             .detach();
         }
         let api = self.api.clone();
+        let social = self.social.clone();
         let route = route.clone();
         cx.spawn(async move |this, cx| {
             let r2 = route.clone();
             let fetched = rt::run(async move {
                 match r2 {
-                    Route::Playlist(id) => api.playlist(&id).await.map(|(p, t)| (Some(p), None, t)),
+                    Route::Playlist(id) => playlist_with_tracks(&api, &social, &id).await.map(|(p, t)| (Some(p), None, t)),
                     Route::Album(id) => api.album(&id).await.map(|(a, t)| (None, Some(a), t)),
                     Route::Liked => api.liked_tracks().await.map(|t| (None, None, t)),
                     _ => unreachable!(),
@@ -2589,6 +2590,40 @@ impl Snapshot {
             if std::fs::write(&tmp, bytes).is_ok() {
                 let _ = std::fs::rename(tmp, Self::path());
             }
+        }
+    }
+}
+
+/// A playlist page: the Web API first, then Spotify's own API when the Web
+/// API fails or sends no tracks, which it does for Spotify-made playlists
+/// (Today's Top Hits and the like). The Web API's header is kept when it has
+/// one, since its snapshot id is what keeps the disk cache valid.
+async fn playlist_with_tracks(
+    api: &crate::api::Api,
+    social: &crate::social::Social,
+    id: &str,
+) -> anyhow::Result<(Playlist, Vec<Track>)> {
+    let web = api.playlist(id).await;
+    if matches!(&web, Ok((_, t)) if !t.is_empty()) {
+        return web;
+    }
+    match crate::pathfinder::playlist_full(social, id, 10_000).await {
+        Ok((own, tracks)) if !tracks.is_empty() => {
+            let mut pl = match web {
+                Ok((p, _)) => p,
+                Err(e) => {
+                    log::info!("playlist {id}: Web API failed ({e:#}); using Spotify's own API");
+                    own
+                }
+            };
+            pl.tracks = Some(crate::api::Count { total: Some(tracks.len() as u32) });
+            crate::api::Api::cache_playlist(id, &pl, &tracks);
+            Ok((pl, tracks))
+        }
+        Ok(_) => web,
+        Err(e) => {
+            log::warn!("playlist {id}: tracks via pathfinder: {e:#}");
+            web
         }
     }
 }

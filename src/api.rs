@@ -688,6 +688,15 @@ impl Api {
         Ok((pl, tracks))
     }
 
+    /// Save a playlist page fetched some other way (Spotify's own API) to the
+    /// disk cache, keyed by the Web API's snapshot when there is one.
+    pub fn cache_playlist(id: &str, pl: &Playlist, tracks: &[Track]) {
+        let mut c = CachedTracks::new(tracks);
+        c.snapshot_id = pl.snapshot_id.clone();
+        c.playlist = Some(pl.clone());
+        disk_cache_write(&format!("playlist-{id}"), &c);
+    }
+
     /// A playlist page from the disk cache only (may be stale; the network
     /// fetch that follows replaces it if the playlist changed).
     pub async fn playlist_cached(id: &str) -> Option<(Playlist, Vec<Track>)> {

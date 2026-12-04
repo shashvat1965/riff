@@ -1,6 +1,6 @@
 [package]
 name = "riff"
-version = "0.1.12"
+version = "0.1.13"
 edition = "2024"
 description = "A fast, native Spotify client for macOS, built with GPUI"
 license = "MIT"
