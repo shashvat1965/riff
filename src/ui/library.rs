@@ -66,7 +66,7 @@ impl LibraryUi {
 
     /// Remember that a library item was just opened (drives "Recents").
     pub fn touch(&mut self, route: &Route) {
-        if matches!(route, Route::Home | Route::Search) {
+        if matches!(route, Route::Home | Route::Search(_)) {
             return;
         }
         self.recent.retain(|r| r != route);

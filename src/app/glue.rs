@@ -17,7 +17,7 @@ const RECONNECT_ATTEMPTS: u32 = 8;
 pub fn route_key(route: &Route) -> String {
     match route {
         Route::Home => "home".into(),
-        Route::Search => "search".into(),
+        Route::Search(_) => "search".into(),
         Route::Liked => "liked".into(),
         Route::Playlist(id) => format!("playlist:{id}"),
         Route::Album(id) => format!("album:{id}"),
@@ -35,7 +35,7 @@ pub fn route_from_key(key: &str) -> Option<Route> {
     Some(match key.split_once(':') {
         None => match key {
             "home" => Route::Home,
-            "search" => Route::Search,
+            "search" => Route::Search(String::new()),
             "liked" => Route::Liked,
             "episodes" => Route::Episodes,
             _ => return None,

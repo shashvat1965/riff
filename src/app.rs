@@ -32,7 +32,10 @@ mod script;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Route {
     Home,
-    Search,
+    /// Search, with the query its results are for ("" is Browse all). Like
+    /// Spotify's /search/<query> URL: typing updates this entry in place, so
+    /// Back returns to the last query, not every keystroke.
+    Search(String),
     Liked,
     Playlist(String),
     Album(String),
@@ -1018,13 +1021,9 @@ impl Root {
                 this.update_in(cx, |this, window, cx| {
                     let target = match route.split_once(':') {
                         None if route == "liked" => Some(Route::Liked),
-                        None if route == "search" => Some(Route::Search),
+                        None if route == "search" => Some(Route::Search(String::new())),
                         None => Some(Route::Home),
-                        Some(("search", q)) => {
-                            this.navigate(Route::Search, window, cx);
-                            this.set_search_query(q.to_string(), cx);
-                            None
-                        }
+                        Some(("search", q)) => Some(Route::Search(q.to_string())),
                         Some(("playlist", id)) => Some(Route::Playlist(id.into())),
                         Some(("album", id)) => Some(Route::Album(id.into())),
                         Some(("artist", id)) => Some(Route::Artist(id.into())),
@@ -1199,13 +1198,47 @@ impl Root {
             self.hist_idx = self.history.len() - 1;
         }
         self.lib.touch(&route);
-        if route == Route::Search {
+        if matches!(route, Route::Search(_)) {
             window.focus(&self.search_focus);
         } else if self.search_focus.is_focused(window) {
             window.focus(&self.root_focus);
         }
+        self.sync_search(cx);
         self.ensure_loaded(&route, false, cx);
         cx.notify();
+    }
+
+    /// Typing in the search field: update the current search entry in place
+    /// (Spotify replaces its /search/<query> URL), or open a new one when the
+    /// current page isn't a search with a query.
+    pub fn search_typed(&mut self, q: String, window: &mut Window, cx: &mut Context<Self>) {
+        match self.route() {
+            Route::Search(cur) if !cur.trim().is_empty() || q.trim().is_empty() => {
+                self.history[self.hist_idx] = Route::Search(q.clone());
+            }
+            _ => {
+                self.navigate(Route::Search(q.clone()), window, cx);
+            }
+        }
+        self.set_search_query(q, cx);
+    }
+
+    /// After a route change: the search field shows the query of the search
+    /// page being shown and is empty everywhere else, as on Spotify; the
+    /// results follow the page's query.
+    fn sync_search(&mut self, cx: &mut Context<Self>) {
+        let q = match self.route() {
+            Route::Search(q) => q.clone(),
+            _ => String::new(),
+        };
+        self.search_ui.input.update(cx, |i, cx| {
+            if i.text() != q {
+                i.set_text(&q, cx);
+            }
+        });
+        if matches!(self.route(), Route::Search(_)) && self.search_query != q {
+            self.set_search_query(q, cx);
+        }
     }
 
     pub fn can_back(&self) -> bool {
@@ -1218,6 +1251,7 @@ impl Root {
         if self.can_back() {
             self.hist_idx -= 1;
             self.hover_anim.clear();
+            self.sync_search(cx);
             cx.notify();
         }
     }
@@ -1225,6 +1259,7 @@ impl Root {
         if self.can_forward() {
             self.hist_idx += 1;
             self.hover_anim.clear();
+            self.sync_search(cx);
             cx.notify();
         }
     }

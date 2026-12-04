@@ -288,7 +288,7 @@ impl Root {
         }
         match self.route().clone() {
             Route::Home => self.render_home(cx),
-            Route::Search => self.render_search(window, cx),
+            Route::Search(_) => self.render_search(window, cx),
             Route::Artist(id) => self.render_artist(&id, cx),
             Route::Section(key) => self.render_section(&key, cx),
             Route::Episode(id) => self.render_episode_page(&id, cx),

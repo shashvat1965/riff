@@ -141,7 +141,9 @@ impl Root {
     fn render_top_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let on_home = *self.route() == Route::Home;
         let searching = self.search_focus.is_focused(window);
-        let query = self.search_query.clone();
+        // The field's own text: after the clear button or Escape it is empty
+        // while the last query's results stay on screen.
+        let query = self.search_ui.input.read(cx).text();
         // RIFF_DEMO (README screenshots): no profile photo, just the initial.
         let avatar = if std::env::var_os("RIFF_DEMO").is_some() {
             None
@@ -274,6 +276,19 @@ impl Root {
                                     .text_color(theme::text())
                                     .child(self.search_ui.input.clone()),
                             )
+                            // Spotify's focused, empty field shows its shortcut as
+                            // keycaps just after the placeholder.
+                            .when(searching && query.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .left(px(254.))
+                                        .top(px(12.))
+                                        .flex()
+                                        .gap_1()
+                                        .children(["⌘", "Shift", "L"].map(keycap)),
+                                )
+                            })
                             .when(!query.is_empty(), |d| {
                                 d.child(
                                     div()
@@ -284,7 +299,7 @@ impl Root {
                                         .child(icon("close", px(24.), theme::subdued()))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             cx.stop_propagation();
-                                            this.run_search("", window, cx);
+                                            this.clear_search_field(cx);
                                             window.focus(&this.search_focus);
                                         })),
                                 )
@@ -322,11 +337,10 @@ impl Root {
                                         },
                                     ),
                             )
+                            // Spotify: clicking the field only focuses it; the page
+                            // changes once something is typed.
                             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, _| {
                                 window.focus(&this.search_focus);
-                            }))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.navigate(Route::Search, window, cx)
                             })),
                     ),
             )
@@ -381,9 +395,9 @@ impl Root {
         match (ks.key.as_str(), ks.modifiers.platform) {
             ("escape", _) if self.fullscreen => self.toggle_fullscreen(window, cx),
             ("escape", _) => self.close_menu(cx),
+            // ⌘K (Spotify desktop) and ⌘⇧L (the web player): focus the field
+            // and select its text, staying on the current page.
             ("k", true) | ("l", true) => {
-                self.navigate(Route::Search, window, cx);
-                // Already on Search: navigate keeps focus, but select the text like Spotify does.
                 window.focus(&self.search_focus);
                 self.search_ui.input.update(cx, |i, cx| i.select_all_text(cx));
             }
@@ -818,4 +832,22 @@ mod tests {
         }
         assert!(moved.iter().all(|&m| m));
     }
+}
+
+/// One key of a shortcut hint, boxed like Spotify's (24 tall, 1px
+/// grey border, 4px radius).
+fn keycap(key: &'static str) -> gpui::Div {
+    div()
+        .h(px(24.))
+        .min_w(px(24.))
+        .px_1()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(gpui::rgb(0x7c7c7c))
+        .text_sm()
+        .text_color(theme::subdued())
+        .child(key)
 }
