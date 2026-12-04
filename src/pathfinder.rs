@@ -766,7 +766,37 @@ fn parse_search(s: &Value) -> SearchResults {
         audiobooks: items(at(s, "/audiobooks")).iter().filter_map(audiobook).collect(),
         genres: items(at(s, "/genres")).iter().filter_map(genre).collect(),
         chip_order: items(at(s, "/chipOrder")).iter().filter_map(|c| text(c, "/typeName")).collect(),
+        top: at(s, "/topResultsV2/itemsV2").as_array().and_then(|a| a.iter().find_map(|i| top_hit(at(i, "/item")))),
+        featured: at(s, "/topResultsV2/featured").as_array().map(|a| a.iter().filter_map(playlist).collect()).unwrap_or_default(),
+        users: items(at(s, "/users")).iter().filter_map(user).collect(),
     }
+}
+
+/// A top-result item; section entities and unknown types are skipped.
+fn top_hit(v: &Value) -> Option<crate::api::TopHit> {
+    use crate::api::TopHit;
+    let d = unwrap(v);
+    match d.get("__typename")?.as_str()? {
+        "Artist" => artist(d).map(TopHit::Artist),
+        "Album" => album(d).map(TopHit::Album),
+        "Playlist" => playlist(d).map(TopHit::Playlist),
+        "Track" => track(d).map(TopHit::Track),
+        "Podcast" => show(d).map(TopHit::Show),
+        "Episode" => episode(d).map(TopHit::Episode),
+        "Audiobook" => audiobook(d).map(TopHit::Audiobook),
+        _ => None,
+    }
+}
+
+/// A search-result profile (`spotify:user:...`).
+fn user(u: &Value) -> Option<crate::api::User> {
+    let u = unwrap(u);
+    let uri = text(u, "/uri")?;
+    Some(crate::api::User {
+        id: id_of(&uri),
+        display_name: text(u, "/displayName").or_else(|| text(u, "/name")),
+        images: sources(at(u, "/avatar")),
+    })
 }
 
 /// A search-result audiobook (`spotify:show:...`), as a show whose publisher
@@ -1033,6 +1063,11 @@ mod tests {
         assert_eq!((g.title.as_str(), g.uri.as_str(), g.color), ("Legends of Indie India", "spotify:page:0JQ5IMCbQBLp9FkSMVNua5", Some(0x104848)));
         assert_eq!(r.chip_order.first().map(String::as_str), Some("TRACKS"));
         assert!(r.chip_order.iter().any(|c| c == "AUDIOBOOKS"));
+        assert!(matches!(&r.top, Some(crate::api::TopHit::Artist(a)) if a.id == "0epOFNiUfyON9EYx7Tpr6V"));
+        assert_eq!(r.featured.len(), 6);
+        assert_eq!(r.featured[0].name, "Alternative 00s");
+        assert_eq!((r.users[0].id.as_str(), r.users[0].display_name.as_deref()), ("223ipihz6atyzhe7xaf2ckf4y", Some("Strokes")));
+        assert!(!r.users[0].images.is_empty());
         // Old shapes: no audiobooks/genres/chipOrder keys, `authors: {items}`.
         let old = json!({ "tracksV2": { "items": [] },
             "audiobooks": { "items": [{ "data": { "uri": "spotify:show:B", "name": "Book",

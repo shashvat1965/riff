@@ -323,6 +323,24 @@ pub struct SearchResults {
     /// Spotify's chip order for this query (its `chipOrder` type names,
     /// e.g. "ARTISTS"); empty from the Web API.
     pub chip_order: Vec<String>,
+    /// Spotify's own pick for the top result (`topResultsV2.itemsV2[0]`).
+    pub top: Option<TopHit>,
+    /// The "Featuring <artist>" shelf (`topResultsV2.featured`).
+    pub featured: Vec<Playlist>,
+    /// "Profiles": user accounts.
+    pub users: Vec<User>,
+}
+
+/// What Spotify put in the top-result card.
+#[derive(Debug, Clone)]
+pub enum TopHit {
+    Artist(Artist),
+    Album(Album),
+    Playlist(Playlist),
+    Track(Track),
+    Show(Show),
+    Episode(Track),
+    Audiobook(Show),
 }
 
 #[derive(Debug, Clone, Deserialize, serde::Serialize)]

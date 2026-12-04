@@ -9,7 +9,7 @@ use gpui::{
 use super::pages::{RowSource, centered_message};
 use super::{When, big_play, icon, icon_button, skeleton};
 use crate::api::Track;
-use crate::app::{Load, Root, Route, fmt_date, fmt_episode_len};
+use crate::app::{Load, Root, Route, fmt_episode_len};
 use crate::theme;
 
 /// Spotify's outlined pill ("Follow" / "Following").
@@ -44,7 +44,8 @@ pub fn episodes_cover(size: gpui::Pixels, radius: gpui::Pixels) -> Div {
 /// "Dec 3 • 1 hr 12 min", or the time left once you've started it.
 pub fn episode_meta_line(t: &Track) -> String {
     let Some(ep) = t.episode.as_ref() else { return String::new() };
-    let date = ep.release_date.as_deref().map(fmt_date).unwrap_or_default();
+    let today = chrono::Local::now().date_naive();
+    let date = ep.release_date.as_deref().map(|d| crate::app::fmt_episode_date(d, today)).unwrap_or_default();
     let len = if ep.fully_played {
         "Played".to_string()
     } else if ep.resume_ms > 0 && t.duration_ms > ep.resume_ms {

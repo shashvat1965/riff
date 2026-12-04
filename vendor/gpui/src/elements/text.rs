@@ -46,10 +46,10 @@ impl Element for &'static str {
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         text_layout: &mut Self::RequestLayoutState,
-        _window: &mut Window,
-        _cx: &mut App,
+        window: &mut Window,
+        cx: &mut App,
     ) {
-        text_layout.prepaint(bounds, self)
+        text_layout.prepaint(bounds, self, window, cx)
     }
 
     fn paint(
@@ -112,10 +112,10 @@ impl Element for SharedString {
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         text_layout: &mut Self::RequestLayoutState,
-        _window: &mut Window,
-        _cx: &mut App,
+        window: &mut Window,
+        cx: &mut App,
     ) {
-        text_layout.prepaint(bounds, self.as_ref())
+        text_layout.prepaint(bounds, self.as_ref(), window, cx)
     }
 
     fn paint(
@@ -279,10 +279,10 @@ impl Element for StyledText {
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _: &mut Self::RequestLayoutState,
-        _window: &mut Window,
-        _cx: &mut App,
+        window: &mut Window,
+        cx: &mut App,
     ) {
-        self.layout.prepaint(bounds, &self.text)
+        self.layout.prepaint(bounds, &self.text, window, cx)
     }
 
     fn paint(
@@ -321,7 +321,11 @@ struct TextLayoutInner {
     truncated: bool,
     size: Option<Size<Pixels>>,
     bounds: Option<Bounds<Pixels>>,
+    /// Re-cuts single-line truncated text at its final width (see prepaint).
+    reshape: Option<Reshape>,
 }
+
+type Reshape = Rc<dyn Fn(Pixels, &mut Window, &mut App) -> Option<(SmallVec<[WrappedLine; 1]>, usize, bool)>>;
 
 impl TextLayout {
     fn layout(
@@ -341,6 +345,29 @@ impl TextLayout {
             runs
         } else {
             vec![text_style.to_run(text.len())]
+        };
+
+        // Taffy may measure a node last at a probe width and then lay it out
+        // at another from its own cache, without calling us again; the lines
+        // kept would then be cut for the probe ("The Be..." in a wide cell).
+        // Keep what's needed to cut again once the real width is known.
+        let reshape: Option<Reshape> = match (&text_style.text_overflow, text_style.line_clamp, text_style.white_space) {
+            (Some(TextOverflow::Truncate(suffix)), None, WhiteSpace::Nowrap) => {
+                let text = text.clone();
+                let runs = runs.clone();
+                let font = text_style.font();
+                let suffix = suffix.clone();
+                Some(Rc::new(move |width: Pixels, window: &mut Window, cx: &mut App| {
+                    let mut wrapper = cx.text_system().line_wrapper(font.clone(), font_size);
+                    let mut runs = runs.clone();
+                    let cut = wrapper.truncate_line(text.clone(), width, &suffix, &mut runs);
+                    let truncated = cut != text;
+                    let len = cut.len();
+                    let lines = window.text_system().shape_text(cut, font_size, &runs, None, None).log_err()?;
+                    Some((lines, len, truncated))
+                }))
+            }
+            _ => None,
         };
 
         window.request_measured_layout(Default::default(), {
@@ -389,6 +416,7 @@ impl TextLayout {
                 }
 
                 let len_full = text.len();
+                let full_text = text.clone();
                 let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
                 // Truncate from the full runs each time: this closure can run
                 // again at a wider width after an earlier cut.
@@ -403,7 +431,9 @@ impl TextLayout {
                 } else {
                     text.clone()
                 };
-                let truncated = text.len() != len_full;
+                // Compare the text, not its length: "The Be…" (a 3-byte
+                // ellipsis) is as many bytes as "The Bends".
+                let truncated = text.len() != len_full || text != full_text;
                 let len = text.len();
 
                 let Some(lines) = window
@@ -426,6 +456,7 @@ impl TextLayout {
                         truncated,
                         size: Some(Size::default()),
                         bounds: None,
+                        reshape: reshape.clone(),
                     });
                     return Size::default();
                 };
@@ -446,6 +477,7 @@ impl TextLayout {
                     truncated,
                     size: Some(size),
                     bounds: None,
+                    reshape: reshape.clone(),
                 });
 
                 size
@@ -453,12 +485,30 @@ impl TextLayout {
         })
     }
 
-    fn prepaint(&self, bounds: Bounds<Pixels>, text: &str) {
+    fn prepaint(&self, bounds: Bounds<Pixels>, text: &str, window: &mut Window, cx: &mut App) {
+        let redo = {
+            let state = self.0.borrow();
+            let state = state
+                .as_ref()
+                .with_context(|| format!("measurement has not been performed on {text}"))
+                .unwrap();
+            let width = bounds.size.width;
+            let cut_elsewhere = state.truncate_width.is_some_and(|w| (w - width).abs() > crate::px(0.5));
+            let overflows = state.size.is_some_and(|s| s.width > width + crate::px(0.5));
+            match &state.reshape {
+                Some(r) if (state.truncated && cut_elsewhere) || overflows => Some(r.clone()),
+                _ => None,
+            }
+        };
+        let fresh = redo.and_then(|r| r(bounds.size.width, window, cx));
         let mut element_state = self.0.borrow_mut();
-        let element_state = element_state
-            .as_mut()
-            .with_context(|| format!("measurement has not been performed on {text}"))
-            .unwrap();
+        let element_state = element_state.as_mut().unwrap();
+        if let Some((lines, len, truncated)) = fresh {
+            element_state.lines = lines;
+            element_state.len = len;
+            element_state.truncated = truncated;
+            element_state.truncate_width = Some(bounds.size.width);
+        }
         element_state.bounds = Some(bounds);
     }
 

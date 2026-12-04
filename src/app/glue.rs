@@ -46,6 +46,7 @@ pub fn route_from_key(key: &str) -> Option<Route> {
         Some(("show", id)) => Route::Show(id.into()),
         Some(("episode", id)) => Route::Episode(id.into()),
         Some(("browse", uri)) => Route::Browse(uri.into()),
+        Some(("search", q)) => Route::Search(q.into()),
         _ => return None,
     })
 }

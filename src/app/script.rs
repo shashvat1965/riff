@@ -13,7 +13,8 @@
 //!   wait MS
 //!   shot NAME           screenshot to <dir>/NAME.png
 //!   state               log the playback state (control-socket JSON)
-//!   route ROUTE         navigate: home | liked | search | playlist:ID | album:ID | artist:ID
+//!   route ROUTE         navigate: home | liked | search[:QUERY] | playlist:ID | album:ID | artist:ID
+//!   filter LABEL        pick a search chip by its label (Songs, Podcasts & Shows, ...)
 //!   # comment
 
 use std::path::PathBuf;
@@ -148,6 +149,17 @@ pub async fn run(this: WeakEntity<Root>, cx: &mut AsyncWindowContext, script: Pa
                     }
                 });
                 cx.background_executor().timer(Duration::from_millis(60)).await;
+            }
+            "filter" if !a.is_empty() => {
+                // A search chip by its label: filter Songs, filter Podcasts & Shows.
+                let label = rest.to_string();
+                let _ = this.update(cx, |root, cx| {
+                    match crate::ui::search::SearchFilter::from_label(&label) {
+                        Some(f) => root.search_ui.filter = f,
+                        None => log::warn!("script: no search chip {label}"),
+                    }
+                    cx.notify();
+                });
             }
             "route" if !a.is_empty() => {
                 // Navigate directly: any route key (home, liked, search, episodes, playlist:ID, show:ID, ...)

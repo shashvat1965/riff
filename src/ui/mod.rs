@@ -11,7 +11,7 @@ pub mod podcast;
 pub mod queue;
 mod skeleton;
 pub mod social;
-mod search;
+pub mod search;
 pub mod settings;
 pub mod text_input;
 
@@ -135,7 +135,7 @@ impl Root {
         if tile.route == Route::Episodes {
             return podcast::episodes_cover(size, radius).into_any_element();
         }
-        self.cover(tile.image.as_deref(), size, radius, tile.kind == TileKind::Artist, cx)
+        self.cover(tile.image.as_deref(), size, radius, matches!(tile.kind, TileKind::Artist | TileKind::Profile), cx)
     }
 
     fn render_top_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {

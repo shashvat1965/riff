@@ -84,6 +84,8 @@ pub enum TileKind {
     Episode,
     /// A Browse category (sub-category tiles on a category page).
     Page,
+    /// A user's profile (search's "Profiles"); opens on the web.
+    Profile,
 }
 
 #[derive(Clone)]
@@ -167,6 +169,18 @@ impl Tile {
             image: t.image.clone(),
             route: Route::Browse(t.uri.clone()),
             kind: TileKind::Page,
+        }
+    }
+    /// A search-result profile: round photo, "Profile" underneath. Riff has
+    /// no profile page, so its route is the `spotify:user:` URI as a browse
+    /// key and a click opens it on the web.
+    pub fn profile(u: &crate::api::User) -> Self {
+        Tile {
+            title: u.display_name.clone().unwrap_or_else(|| u.id.clone()).into(),
+            subtitle: "Profile".into(),
+            image: pick_image(&u.images, 300),
+            route: Route::Browse(format!("spotify:user:{}", u.id)),
+            kind: TileKind::Profile,
         }
     }
     pub fn from_card(c: &crate::pathfinder::Card) -> Option<Self> {
@@ -2432,6 +2446,33 @@ pub fn fmt_count(n: u64) -> String {
         out.push(c);
     }
     out
+}
+
+/// Spotify's short episode date in search: "Jan 19" this year, "Mar 2025"
+/// otherwise.
+pub fn fmt_date_short(iso: &str, this_year: i32) -> String {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let parts: Vec<&str> = iso.get(..10).unwrap_or(iso).split('-').collect();
+    let month = |m: &str| m.parse::<usize>().ok().filter(|m| (1..=12).contains(m)).map(|m| MONTHS[m - 1]);
+    match parts.as_slice() {
+        [y, m, d] => match (y.parse::<i32>(), month(m), d.parse::<u32>()) {
+            (Ok(y), Some(m), Ok(d)) if y == this_year => format!("{m} {d}"),
+            (Ok(y), Some(m), _) => format!("{m} {y}"),
+            _ => iso.to_string(),
+        },
+        [y, m] => month(m).map(|m| format!("{m} {y}")).unwrap_or_else(|| iso.to_string()),
+        _ => iso.to_string(),
+    }
+}
+
+/// Spotify's episode date: the weekday for the past week ("Sunday"), else
+/// "Jan 19" this year, "Mar 2025" before.
+pub fn fmt_episode_date(iso: &str, today: chrono::NaiveDate) -> String {
+    use chrono::Datelike;
+    match chrono::NaiveDate::parse_from_str(iso.get(..10).unwrap_or(iso), "%Y-%m-%d") {
+        Ok(d) if (0..7).contains(&(today - d).num_days()) => d.format("%A").to_string(),
+        _ => fmt_date_short(iso, today.year()),
+    }
 }
 
 pub fn fmt_date(iso: &str) -> String {

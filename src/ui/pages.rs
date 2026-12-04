@@ -103,7 +103,7 @@ fn bar_opacity(offset: f32, start: f32) -> f32 {
 
 /// Spotify's `--content-spacing`: 16px on a 600px panel up to 24px at 1024px.
 /// Collection pages use it for the side padding and the header/action-bar gaps.
-fn content_spacing(main_w: f32) -> f32 {
+pub(super) fn content_spacing(main_w: f32) -> f32 {
     (16. + (main_w - 600.) * 8. / 424.).clamp(16., 24.)
 }
 
@@ -577,9 +577,15 @@ impl Root {
     }
 
     pub fn render_card_w(&mut self, ix: usize, tile: Tile, width: f32, cx: &mut Context<Self>) -> AnyElement {
+        self.render_card_opts(ix, tile, width, 1, cx)
+    }
+
+    /// A card whose title wraps to `title_lines` lines (search clamps to 2).
+    pub fn render_card_opts(&mut self, ix: usize, tile: Tile, width: f32, title_lines: usize, cx: &mut Context<Self>) -> AnyElement {
         let size = px(width - 24.);
         let artist = tile.kind == TileKind::Artist;
-        let playable = tile.kind != TileKind::Page;
+        let profile = tile.kind == TileKind::Profile;
+        let playable = !matches!(tile.kind, TileKind::Page | TileKind::Profile);
         let cover = self.tile_cover(&tile, size, px(6.), cx);
         let playing = self.playback.is_current_context(&tile.route) && self.playback.playing;
         let route = tile.route.clone();
@@ -625,20 +631,32 @@ impl Root {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(div().w(px(width - 24.)).truncate().text_base().line_height(px(22.)).child(tile.title.clone()))
+                    .child(
+                        div()
+                            .w(px(width - 24.))
+                            .text_base()
+                            .line_height(px(22.))
+                            .when_else(title_lines > 1, |d| d.line_clamp(title_lines), |d| d.truncate())
+                            .child(tile.title.clone()),
+                    )
                     .child(
                         div()
                             .text_sm()
                             .line_height(px(19.))
                             .text_color(theme::subdued())
                             .line_clamp(2)
-                            .when(artist, |d| d.truncate())
+                            .when(artist || profile, |d| d.truncate())
                             // Editorial descriptions carry line breaks; the clamp
                             // only counts wrapped lines, so flatten them.
-                            .child(SharedString::from(tile.subtitle.replace('\n', " "))),
+                            .when(!tile.subtitle.is_empty(), |d| d.child(SharedString::from(tile.subtitle.replace('\n', " ")))),
                     ),
             )
-            .on_click(cx.listener(move |this, _, window, cx| this.navigate(route.clone(), window, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| match &route {
+                Route::Browse(uri) if uri.starts_with("spotify:user:") => {
+                    cx.open_url(&format!("https://open.spotify.com/user/{}", uri.trim_start_matches("spotify:user:")))
+                }
+                _ => this.navigate(route.clone(), window, cx),
+            }))
             .into_any_element()
     }
 

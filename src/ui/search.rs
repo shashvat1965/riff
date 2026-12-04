@@ -22,19 +22,26 @@ pub enum SearchFilter {
     Playlists,
     Podcasts,
     Audiobooks,
+    Profiles,
     Genres,
 }
 
 impl SearchFilter {
+    /// The chip with this label (for scripts).
+    pub fn from_label(label: &str) -> Option<SearchFilter> {
+        Self::DEFAULT_ORDER.into_iter().find(|f| f.label().eq_ignore_ascii_case(label.trim()))
+    }
+
     /// The order used when Spotify doesn't send one.
-    const DEFAULT_ORDER: [SearchFilter; 8] = [
+    const DEFAULT_ORDER: [SearchFilter; 9] = [
         SearchFilter::All,
-        SearchFilter::Artists,
         SearchFilter::Songs,
+        SearchFilter::Artists,
         SearchFilter::Playlists,
         SearchFilter::Albums,
         SearchFilter::Podcasts,
         SearchFilter::Audiobooks,
+        SearchFilter::Profiles,
         SearchFilter::Genres,
     ];
 
@@ -48,6 +55,7 @@ impl SearchFilter {
             SearchFilter::Playlists => "Playlists",
             SearchFilter::Podcasts => "Podcasts & Shows",
             SearchFilter::Audiobooks => "Audiobooks",
+            SearchFilter::Profiles => "Profiles",
             SearchFilter::Genres => "Genres & Moods",
         }
     }
@@ -75,7 +83,8 @@ pub fn chip_order(order: &[String], results: &crate::api::SearchResults) -> Vec<
             "PODCASTS" | "EPISODES" => push(SearchFilter::Podcasts, &mut out),
             "AUDIOBOOKS" => push(SearchFilter::Audiobooks, &mut out),
             "GENRES" => push(SearchFilter::Genres, &mut out),
-            // VIDEOS, USERS, ...: no chip in Riff.
+            "USERS" => push(SearchFilter::Profiles, &mut out),
+            // VIDEOS, ...: no chip in Riff.
             _ => {}
         }
     }
@@ -85,6 +94,7 @@ pub fn chip_order(order: &[String], results: &crate::api::SearchResults) -> Vec<
     out.retain(|f| match f {
         SearchFilter::Audiobooks => !results.audiobooks.is_empty(),
         SearchFilter::Genres => !results.genres.is_empty(),
+        SearchFilter::Profiles => !results.users.is_empty(),
         _ => true,
     });
     out
@@ -128,6 +138,12 @@ pub struct SearchUi {
     pub input: Entity<TextInput>,
     pub filter: SearchFilter,
     pub categories: Option<Load<Vec<Category>>>,
+    /// The chip row, for its overflow arrows.
+    pub chips_scroll: gpui::ScrollHandle,
+    /// The results, back to the top when the query or tab changes.
+    pub results_scroll: gpui::ScrollHandle,
+    /// (query, tab) the results were last drawn for.
+    pub shown: (String, Option<SearchFilter>),
 }
 
 impl SearchUi {
@@ -136,6 +152,9 @@ impl SearchUi {
             input: cx.new(|cx| TextInput::new("What do you want to play?", cx)),
             filter: SearchFilter::All,
             categories: None,
+            chips_scroll: gpui::ScrollHandle::new(),
+            results_scroll: gpui::ScrollHandle::new(),
+            shown: (String::new(), None),
         }
     }
 }
@@ -154,14 +173,75 @@ pub fn tile_height(w: f32) -> f32 {
     (w * 0.5618).round()
 }
 
+/// Search's side padding and content width: Spotify's `--content-spacing`.
+pub fn search_content(main_w: f32) -> (f32, f32) {
+    let pad = super::pages::content_spacing(main_w);
+    (pad, main_w - 2. * pad)
+}
+
 /// The All tab's top row: Spotify's results grid has as many 180px columns
-/// (12px gaps) as fit; the top result spans two of them, the songs the rest.
-/// Returns the top result card's width.
-pub fn top_result_width(main_w: f32) -> f32 {
-    let content = main_w - 48.;
-    let n = (((content + 12.) / 192.).floor() as i64).max(4) as f32;
+/// (12px gaps) as fit the content. With four or more, the top result spans
+/// two and the songs sit beside it; with fewer, the songs go underneath at
+/// full width. Returns (top result width, songs beside it).
+pub fn top_result_width(main_w: f32) -> (f32, bool) {
+    let (_, content) = search_content(main_w);
+    let n = (((content + 12.) / 192.).floor() as i64).max(1) as f32;
+    if n < 4. {
+        return (content, false);
+    }
     let col = (content - 12. * (n - 1.)) / n;
-    2. * col + 12.
+    (2. * col + 12., true)
+}
+
+/// A search shelf (All tab, Podcasts & Shows): the row is the content plus
+/// 12px either side, cut into as many 180px cards as fit, no gaps.
+/// Returns (cards, card width).
+pub fn search_shelf(main_w: f32) -> (usize, f32) {
+    let row = search_content(main_w).1 + 24.;
+    let n = ((row / 180.).floor() as i64).max(1) as usize;
+    (n, (row / n as f32 * 100.).floor() / 100.)
+}
+
+/// A tab's card grid (Artists, Albums, ...): columns of at least 180 plus a
+/// 24px gutter across the content, cards edge to edge (3 x 234 at 738).
+pub fn search_grid(main_w: f32) -> (usize, f32) {
+    let content = search_content(main_w).1;
+    let n = (((content + 24.) / 204.).floor() as i64).max(1) as usize;
+    (n, (content / n as f32 * 100.).floor() / 100.)
+}
+
+/// Cards as Spotify's search shows them: playlists "By <owner>", podcasts
+/// their publisher, episodes "Jan 19 • 4 min".
+fn search_tile(tile: Tile) -> Tile {
+    use crate::app::TileKind;
+    let sub = tile.subtitle.to_string();
+    let subtitle = match tile.kind {
+        TileKind::Playlist => sub.strip_prefix("Playlist • ").map(|o| format!("By {o}")).unwrap_or(sub),
+        TileKind::Show => sub.strip_prefix("Podcast • ").map(str::to_string).unwrap_or(sub),
+        _ => sub,
+    };
+    Tile { subtitle: subtitle.into(), ..tile }
+}
+
+fn episode_tile(t: &crate::api::Track) -> Option<Tile> {
+    let tile = Tile::episode(t)?;
+    let ep = t.episode.as_ref()?;
+    let today = chrono::Local::now().date_naive();
+    let date = ep.release_date.as_deref().map(|d| crate::app::fmt_episode_date(d, today)).unwrap_or_default();
+    let len = crate::app::fmt_episode_len(t.duration_ms);
+    Some(Tile { subtitle: format!("{date} • {len}").trim_start_matches(" • ").to_string().into(), ..tile })
+}
+
+fn heading(title: impl Into<SharedString>) -> gpui::Div {
+    div()
+        .h(px(48.))
+        .flex_none()
+        .flex()
+        .items_end()
+        .text_2xl()
+        .line_height(px(29.))
+        .font_weight(FontWeight::BOLD)
+        .child(title.into())
 }
 
 /// Used when `/browse/categories` is unavailable.
@@ -287,6 +367,12 @@ impl Root {
         if self.search_query.trim().is_empty() {
             return self.render_browse_all(cx);
         }
+        // Each query and each tab opens at the top, as Spotify's pages do.
+        let shown = (self.search_query.trim().to_string(), matches!(self.search, Some(Load::Ready(_))).then_some(self.search_ui.filter));
+        if shown != self.search_ui.shown {
+            self.search_ui.results_scroll.set_offset(gpui::point(px(0.), px(0.)));
+            self.search_ui.shown = shown;
+        }
         let chips = self.render_search_chips(cx);
         let body = self.render_search_body(cx);
         div()
@@ -294,7 +380,15 @@ impl Root {
             .flex()
             .flex_col()
             .child(chips)
-            .child(div().id("search-scroll").flex_1().min_h_0().overflow_y_scroll().child(body))
+            .child(
+                div()
+                    .id("search-scroll")
+                    .track_scroll(&self.search_ui.results_scroll)
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(body),
+            )
             .into_any_element()
     }
 
@@ -304,17 +398,77 @@ impl Root {
             Some(Load::Ready(r)) => chip_order(&r.chip_order, r),
             _ => SearchFilter::DEFAULT_ORDER[..6].to_vec(),
         };
-        // Nine chips overflow a narrow main panel: scroll sideways, as Spotify's row does.
-        let mut row = div().id("search-chips").overflow_x_scroll().flex().flex_none().gap_2().px_6().pt_4().pb_2();
+        let pad = search_content(self.main_w).0;
+        // Nine chips overflow a narrow main panel: the row scrolls sideways,
+        // and like Spotify's it fades out under a round arrow at the end that
+        // has more chips (each arrow click moves the row along).
+        let handle = self.search_ui.chips_scroll.clone();
+        let mut row = div()
+            .id("search-chips")
+            .track_scroll(&handle)
+            .overflow_x_scroll()
+            .flex()
+            .gap_2()
+            .px(px(pad))
+            .py_2();
         for (ix, filter) in chips.into_iter().enumerate() {
-            row = row.child(chip(("search-chip", ix), filter.label(), current == filter).on_click(cx.listener(
+            row = row.child(chip(("search-chip", ix), filter.label(), current == filter).flex_none().on_click(cx.listener(
                 move |this, _, _, cx| {
                     this.search_ui.filter = filter;
                     cx.notify();
                 },
             )));
         }
-        row.into_any_element()
+        let x = -f32::from(handle.offset().x);
+        let max = f32::from(handle.max_offset().width);
+        let arrow = |id: &'static str, right: bool, cx: &mut Context<Self>| {
+            let h = handle.clone();
+            let bg = gpui::Hsla::from(theme::surface());
+            let clear = gpui::Hsla { a: 0., ..bg };
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .when_else(right, |d| d.right_0().pr(px(pad - 8.)).justify_end(), |d| d.left_0().pl(px(pad - 8.)))
+                .w(px(88.))
+                .flex()
+                .items_center()
+                .bg(gpui::linear_gradient(
+                    if right { 90. } else { 270. },
+                    gpui::linear_color_stop(clear, 0.),
+                    gpui::linear_color_stop(bg, 0.6),
+                ))
+                .child(
+                    div()
+                        .id(id)
+                        .size(px(32.))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .bg(theme::surface())
+                        .hover(|s| s.bg(theme::elevated()))
+                        .child(super::icon(if right { "chevron_right" } else { "chevron_left" }, px(16.), theme::text()))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            let o = h.offset();
+                            let max = f32::from(h.max_offset().width);
+                            let to = (-f32::from(o.x) + if right { 240. } else { -240. }).clamp(0., max);
+                            h.set_offset(gpui::point(px(-to), o.y));
+                            cx.notify();
+                        })),
+                )
+        };
+        let left = (x > 1.).then(|| arrow("chips-left", false, cx));
+        let right = (max - x > 1.).then(|| arrow("chips-right", true, cx));
+        div()
+            .relative()
+            .flex_none()
+            .pt_2()
+            .child(row)
+            .children(left)
+            .children(right)
+            .into_any_element()
     }
 
     fn render_browse_all(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -427,6 +581,7 @@ impl Root {
             SearchFilter::Playlists => results.playlists.is_empty(),
             SearchFilter::Podcasts => results.shows.is_empty() && results.episodes.is_empty(),
             SearchFilter::Audiobooks => results.audiobooks.is_empty(),
+            SearchFilter::Profiles => results.users.is_empty(),
             SearchFilter::Genres => results.genres.is_empty(),
         };
         if empty {
@@ -455,17 +610,16 @@ impl Root {
             SearchFilter::Playlists => {
                 self.render_card_grid(32, results.playlists.iter().map(Tile::playlist).collect(), cx)
             }
-            // Spotify's "Podcasts & Shows" tab: a row of shows, then the episodes.
+            // Spotify's "Podcasts & Shows" tab: a shelf of shows, then the episodes.
             SearchFilter::Podcasts => {
+                let pad = search_content(self.main_w).0;
                 let shows: Vec<Tile> = results.shows.iter().map(Tile::show).collect();
-                let mut page = div().flex().flex_col().pb_10();
+                let mut page = div().flex().flex_col().gap_8().px(px(pad)).pt_8().pb_10();
                 if !shows.is_empty() {
-                    page = page.child(self.render_card_section(33, "Podcasts", &shows, cx));
+                    page = page.child(self.render_search_shelf(33, "Podcasts & Shows", shows, cx));
                 }
                 if !results.episodes.is_empty() {
-                    let mut list = div().flex().flex_col().gap_2().px_6().pt_4().child(
-                        div().h(px(48.)).flex().items_end().text_2xl().line_height(px(29.)).font_weight(FontWeight::BOLD).child("Episodes"),
-                    );
+                    let mut list = div().flex().flex_col().gap_2().child(heading("Episodes"));
                     for (i, t) in results.episodes.iter().enumerate() {
                         list = list.child(self.render_episode_row(RowSource::SearchEpisodes, i, t, true, cx));
                     }
@@ -476,71 +630,125 @@ impl Root {
             SearchFilter::Audiobooks => {
                 self.render_card_grid(34, results.audiobooks.iter().map(Tile::audiobook).collect(), cx)
             }
+            SearchFilter::Profiles => self.render_card_grid(36, results.users.iter().map(Tile::profile).collect(), cx),
             // Spotify shows genres here as cards (artwork, name under it), not Browse tiles.
             SearchFilter::Genres => self.render_card_grid(35, results.genres.iter().map(Tile::browse).collect(), cx),
         }
     }
 
+    /// A tab's grid: Spotify's cards edge to edge from the content's left
+    /// edge, 32 below the chips, titles wrapping to two lines.
     fn render_card_grid(&mut self, sec: usize, tiles: Vec<Tile>, cx: &mut Context<Self>) -> AnyElement {
-        let mut grid = div().flex().flex_wrap().px_3().pt_2().pb_10();
+        let (pad, _) = search_content(self.main_w);
+        let (_, w) = search_grid(self.main_w);
+        let mut grid = div().flex().flex_wrap().px(px(pad)).pt_8().pb_10();
         for (i, tile) in tiles.into_iter().enumerate() {
-            grid = grid.child(self.render_card(sec * 100 + i, tile, cx));
+            grid = grid.child(self.render_card_opts(sec * 100 + i, search_tile(tile), w, 2, cx));
         }
         grid.into_any_element()
     }
 
-    /// "All": top result, the first songs, then a shelf per type.
+    /// One shelf: heading, then as many cards as fit, the row bleeding 12px
+    /// either side so the first cover lines up with the heading.
+    fn render_search_shelf(&mut self, sec: usize, title: impl Into<SharedString>, tiles: Vec<Tile>, cx: &mut Context<Self>) -> AnyElement {
+        let (n, w) = search_shelf(self.main_w);
+        let mut row = div().flex().overflow_hidden().mx(px(-12.));
+        for (i, tile) in tiles.into_iter().take(n).enumerate() {
+            row = row.child(self.render_card_opts(sec * 100 + i, search_tile(tile), w, 2, cx));
+        }
+        div().flex().flex_col().gap_2().child(heading(title)).child(row).into_any_element()
+    }
+
+    /// "All": top result and songs, then a shelf per type in Spotify's order.
     fn render_search_all(&mut self, results: &crate::api::SearchResults, cx: &mut Context<Self>) -> AnyElement {
-        // Top result: the first artist if its name matches, else a Spotify-made
-        // playlist whose name matches (Daily Mix, Discover Weekly...), else the
-        // first track.
-        let q = self.search_query.trim().to_lowercase();
-        // An artist with no photo is usually a namesake upload; a matching show wins then.
-        let top_artist = results
-            .artists
-            .first()
-            .filter(|a| a.name.to_lowercase().starts_with(&q) && !a.images.is_empty())
-            .cloned();
-        let top_show = results.shows.first().filter(|s| !q.is_empty() && s.name.to_lowercase().starts_with(&q)).cloned();
-        let top_mix = results
-            .playlists
-            .iter()
-            .find(|p| !q.is_empty() && p.owner.id == "spotify" && p.name.to_lowercase().starts_with(&q))
-            .cloned();
-        // Each candidate: (cover, title, subtitle, what a click does).
+        use crate::api::TopHit;
         enum TopClick {
             Open(Route),
-            PlayFirstSong,
+            PlaySong(usize),
         }
-        let top = if let Some(a) = top_artist {
-            let tile = Tile::artist(&a);
-            Some((tile.clone(), tile.title.clone(), SharedString::from("Artist"), TopClick::Open(tile.route)))
-        } else if let Some(sh) = top_show {
-            let tile = Tile::show(&sh);
-            let sub = if sh.publisher.is_empty() { "Podcast".to_string() } else { format!("Podcast • {}", sh.publisher) };
-            Some((tile.clone(), tile.title.clone(), sub.into(), TopClick::Open(tile.route)))
-        } else if let Some(p) = top_mix {
-            let tile = Tile::playlist(&p);
-            Some((tile.clone(), tile.title.clone(), "Playlist • Spotify".into(), TopClick::Open(tile.route)))
-        } else {
-            results.tracks.first().map(|t| {
-                let tile = Tile {
-                    title: t.name.clone().into(),
-                    subtitle: t.artist_names().into(),
-                    image: t.image(300),
-                    route: Route::Search(String::new()),
-                    kind: crate::app::TileKind::Album,
-                };
-                (tile, t.name.clone().into(), format!("Song • {}", t.artist_names()).into(), TopClick::PlayFirstSong)
-            })
+        let song_ix = |t: &crate::api::Track| results.tracks.iter().position(|x| x.id == t.id && x.id.is_some()).unwrap_or(0);
+        let song_tile = |t: &crate::api::Track| Tile {
+            title: t.name.clone().into(),
+            subtitle: t.artist_names().into(),
+            image: t.image(300),
+            route: Route::Search(String::new()),
+            kind: crate::app::TileKind::Album,
         };
+        // Spotify's own pick when it sends one; otherwise the old guess: the
+        // first artist if its name matches, a matching show, a Spotify-made
+        // playlist, else the first song.
+        let top: Option<(Tile, SharedString, TopClick)> = match &results.top {
+            Some(TopHit::Artist(a)) => {
+                let t = Tile::artist(a);
+                Some((t.clone(), "Artist".into(), TopClick::Open(t.route)))
+            }
+            Some(TopHit::Album(a)) => {
+                let t = Tile::album(a);
+                let by = a.artists.iter().map(|x| x.name.as_str()).collect::<Vec<_>>().join(", ");
+                Some((t.clone(), format!("Album • {by}").into(), TopClick::Open(t.route)))
+            }
+            Some(TopHit::Playlist(p)) => {
+                let t = Tile::playlist(p);
+                Some((t.clone(), t.subtitle.clone(), TopClick::Open(t.route)))
+            }
+            Some(TopHit::Show(sh)) => {
+                let t = Tile::show(sh);
+                Some((t.clone(), t.subtitle.clone(), TopClick::Open(t.route)))
+            }
+            Some(TopHit::Audiobook(sh)) => {
+                let t = Tile::audiobook(sh);
+                Some((t.clone(), format!("Audiobook • {}", sh.publisher).trim_end_matches(" • ").to_string().into(), TopClick::Open(t.route)))
+            }
+            Some(TopHit::Episode(e)) => Tile::episode(e).map(|t| {
+                let show = e.artist_names();
+                (t.clone(), format!("Episode • {show}").trim_end_matches(" • ").to_string().into(), TopClick::Open(t.route))
+            }),
+            Some(TopHit::Track(t)) => {
+                Some((song_tile(t), format!("Song • {}", t.artist_names()).into(), TopClick::PlaySong(song_ix(t))))
+            }
+            None => None,
+        };
+        let top = top.or_else(|| {
+            let q = self.search_query.trim().to_lowercase();
+            // An artist with no photo is usually a namesake upload; a matching show wins then.
+            let top_artist = results.artists.first().filter(|a| a.name.to_lowercase().starts_with(&q) && !a.images.is_empty());
+            let top_show = results.shows.first().filter(|s| !q.is_empty() && s.name.to_lowercase().starts_with(&q));
+            let top_mix = results
+                .playlists
+                .iter()
+                .find(|p| !q.is_empty() && p.owner.id == "spotify" && p.name.to_lowercase().starts_with(&q));
+            if let Some(a) = top_artist {
+                let t = Tile::artist(a);
+                Some((t.clone(), "Artist".into(), TopClick::Open(t.route)))
+            } else if let Some(sh) = top_show {
+                let t = Tile::show(sh);
+                Some((t.clone(), t.subtitle.clone(), TopClick::Open(t.route)))
+            } else if let Some(p) = top_mix {
+                let t = Tile::playlist(p);
+                Some((t.clone(), "Playlist • Spotify".into(), TopClick::Open(t.route)))
+            } else {
+                results.tracks.first().map(|t| (song_tile(t), format!("Song • {}", t.artist_names()).into(), TopClick::PlaySong(0)))
+            }
+        });
+        // "Featuring <artist>" only follows an artist top result.
+        let featuring = match &top {
+            Some((t, _, _)) if t.kind == crate::app::TileKind::Artist => Some(format!("Featuring {}", t.title)),
+            _ => None,
+        };
+
+        let (top_w, beside) = top_result_width(self.main_w);
         let top_card = match top {
-            Some((tile, title, sub, click)) => {
+            Some((tile, sub, click)) => {
+                let title = tile.title.clone();
                 let cover = self.tile_cover(&tile, px(92.), px(6.), cx);
                 let round = tile.kind == crate::app::TileKind::Artist;
                 let play_route = match &click {
                     TopClick::Open(r) => Some(r.clone()),
-                    TopClick::PlayFirstSong => None,
+                    TopClick::PlaySong(_) => None,
+                };
+                let song = match &click {
+                    TopClick::PlaySong(i) => *i,
+                    TopClick::Open(_) => 0,
                 };
                 let playing = play_route.as_ref().is_some_and(|r| self.playback.is_current_context(r) && self.playback.playing);
                 let play_btn = super::big_play("top-result-play", px(48.), playing).on_click(cx.listener(
@@ -548,14 +756,14 @@ impl Root {
                         cx.stop_propagation();
                         match &play_route {
                             Some(r) => this.play_route(r, cx),
-                            None => this.play_from(&RowSource::Search, 0, cx),
+                            None => this.play_from(&RowSource::Search, song, cx),
                         }
                     },
                 ));
-                top_result_card(top_result_width(self.main_w), cover, round, title, sub, play_btn, playing)
+                top_result_card(top_w, beside, cover, round, title, sub, play_btn, playing)
                     .on_click(cx.listener(move |this, _, window, cx| match &click {
                         TopClick::Open(r) => this.navigate(r.clone(), window, cx),
-                        TopClick::PlayFirstSong => this.play_from(&RowSource::Search, 0, cx),
+                        TopClick::PlaySong(i) => this.play_from(&RowSource::Search, *i, cx),
                     }))
                     .into_any_element()
             }
@@ -566,54 +774,40 @@ impl Root {
         for (i, t) in results.tracks.iter().take(4).enumerate() {
             songs = songs.child(self.render_search_song(i, t, cx));
         }
+        let top_col = div().flex().flex_col().gap_2().child(heading("Top result")).child(top_card);
+        let songs_col = (!results.tracks.is_empty()).then(|| div().flex().flex_col().gap_2().child(heading("Songs")).child(songs));
 
-        let heading = |title: &'static str| {
-            div().h(px(48.)).flex().items_end().text_2xl().line_height(px(29.)).font_weight(FontWeight::BOLD).child(title)
-        };
+        let (pad, _) = search_content(self.main_w);
         // Spotify's All tab: sections 32 apart, the first 32 below the chips.
-        let mut page = div()
-            .flex()
-            .flex_col()
-            .gap_8()
-            .px_6()
-            .pt_8()
-            .pb_10()
-            .child(
+        let mut page = div().flex().flex_col().gap_8().px(px(pad)).pt_8().pb_10();
+        page = if beside {
+            page.child(
                 div()
                     .flex()
                     .gap_3()
-                    .child(
-                        div()
-                            .w(px(top_result_width(self.main_w)))
-                            .flex_none()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(heading("Top result"))
-                            .child(top_card),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(heading("Songs"))
-                            .child(songs),
-                    ),
-            );
-        let sections: Vec<(&str, Vec<Tile>)> = vec![
-            ("Artists", results.artists.iter().map(Tile::artist).collect()),
-            ("Albums", results.albums.iter().map(Tile::album).collect()),
-            ("Playlists", results.playlists.iter().map(Tile::playlist).collect()),
-            ("Podcasts", results.shows.iter().map(Tile::show).collect()),
-            ("Episodes", results.episodes.iter().filter_map(Tile::episode).collect()),
-            ("Audiobooks", results.audiobooks.iter().map(Tile::audiobook).collect()),
-        ];
+                    .child(top_col.w(px(top_w)).flex_none())
+                    .children(songs_col.map(|c| c.flex_1().min_w_0())),
+            )
+        } else {
+            page.child(top_col).children(songs_col)
+        };
+        let mut sections: Vec<(SharedString, Vec<Tile>)> = Vec::new();
+        if let Some(title) = featuring {
+            sections.push((title.into(), results.featured.iter().map(Tile::playlist).collect()));
+        }
+        sections.extend([
+            ("Artists".into(), results.artists.iter().map(Tile::artist).collect()),
+            ("Albums".into(), results.albums.iter().map(Tile::album).collect()),
+            ("Playlists".into(), results.playlists.iter().map(Tile::playlist).collect()),
+            ("Podcasts".into(), results.shows.iter().map(Tile::show).collect()),
+            ("Episodes".into(), results.episodes.iter().filter_map(episode_tile).collect()),
+            ("Audiobooks".into(), results.audiobooks.iter().map(Tile::audiobook).collect()),
+            ("Profiles".into(), results.users.iter().map(Tile::profile).collect()),
+            ("Genres & Moods".into(), results.genres.iter().map(Tile::browse).collect()),
+        ]);
         for (i, (title, tiles)) in sections.into_iter().enumerate() {
             if !tiles.is_empty() {
-                page = page.child(self.render_card_section(20 + i, title, &tiles, cx));
+                page = page.child(self.render_search_shelf(20 + i, title, tiles, cx));
             }
         }
         page.into_any_element()
@@ -793,6 +987,7 @@ fn tile_art(w: f32, h: f32) -> TileArt {
 /// shadow, 32px bold title; #282828 and a green play button on hover.
 fn top_result_card(
     width: f32,
+    fixed_height: bool,
     cover: AnyElement,
     round: bool,
     title: SharedString,
@@ -810,7 +1005,9 @@ fn top_result_card(
         .id("top-result")
         .group("top-result")
         .relative()
-        .h(px(226.))
+        // Beside the songs it is as tall as their four rows; on its own it
+        // fits its content.
+        .when(fixed_height, |d| d.h(px(226.)))
         .p_5()
         .rounded_lg()
         .bg(rgb_hex(0x181818))
@@ -877,8 +1074,8 @@ mod tests {
         // Artists first for a band; missing types follow in the default order.
         let order = vec!["ARTISTS".to_string(), "GENRES".to_string()];
         assert_eq!(chip_order(&order, &r), [All, Artists, Genres, Songs, Playlists, Albums, Podcasts, Audiobooks]);
-        // The Web API sends no order.
-        assert_eq!(chip_order(&[], &r), SearchFilter::DEFAULT_ORDER);
+        // The Web API sends no order; Profiles hides without users.
+        assert_eq!(chip_order(&[], &r), [All, Songs, Artists, Playlists, Albums, Podcasts, Audiobooks, Genres]);
     }
 
     #[test]
@@ -909,7 +1106,32 @@ mod tests {
 
     #[test]
     fn top_result_spans_two_columns() {
-        assert_eq!(top_result_width(1076.), 404.);
+        assert_eq!(top_result_width(1076.), (404., true));
+        // Riff's default width: three columns, so songs go underneath.
+        let (w, beside) = top_result_width(748.);
+        assert!(!beside && (w - 710.4).abs() < 0.1);
+    }
+
+    #[test]
+    fn search_cards_match_spotify_at_738() {
+        // Measured on open.spotify.com with a 738px main panel.
+        let (pad, content) = search_content(738.);
+        assert!((pad - 18.6).abs() < 0.1 && (content - 700.8).abs() < 0.1);
+        let (n, w) = search_shelf(738.);
+        assert_eq!(n, 4);
+        assert!((w - 181.2).abs() < 0.1);
+        let (n, w) = search_grid(738.);
+        assert_eq!(n, 3);
+        assert!((w - 233.6).abs() < 0.1);
+    }
+
+    #[test]
+    fn short_episode_dates() {
+        assert_eq!(crate::app::fmt_date_short("2026-01-19", 2026), "Jan 19");
+        assert_eq!(crate::app::fmt_date_short("2025-03-02", 2026), "Mar 2025");
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
+        assert_eq!(crate::app::fmt_episode_date("2026-11-29", today), "Sunday");
+        assert_eq!(crate::app::fmt_episode_date("2026-10-11", today), "Oct 11");
     }
 
     #[test]
