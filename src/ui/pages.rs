@@ -1376,6 +1376,7 @@ impl Root {
         let on_tour = info.as_ref().filter(|i| !i.concerts.is_empty()).map(|i| render_on_tour(id, i));
         let about = info.clone().map(|i| self.render_artist_about(&artist, &i, cx));
         let pick = info.as_ref().and_then(|i| i.pick.clone()).map(|p| self.render_artist_pick(&p, image.as_deref(), cx));
+        let videos = info.as_ref().filter(|i| !i.videos.is_empty()).map(|i| self.render_music_videos(&i.videos, cx));
         let mut shelf = |this: &mut Self, ix: usize, title: String, tiles: Vec<Tile>| {
             (!tiles.is_empty()).then(|| this.render_card_row(ix, &title, &tiles, None, cx))
         };
@@ -1453,6 +1454,7 @@ impl Root {
                     .children(pick)
                     .children(discography)
                     .children(featuring)
+                    .children(videos)
                     .children(on_tour)
                     .children(about)
                     .children(discovered)
@@ -1786,7 +1788,16 @@ impl Root {
             .child(div().text_2xl().font_weight(FontWeight::BOLD).child("About"))
             .child(
                 div()
+                    .id("artist-about")
                     .relative()
+                    .cursor_pointer()
+                    .on_click(cx.listener({
+                        let id = artist.id.clone();
+                        move |this, _, _, cx| {
+                            this.about = Some(id.clone());
+                            cx.notify();
+                        }
+                    }))
                     .w_full()
                     .h(px(516.))
                     .rounded(px(8.))
@@ -1819,6 +1830,240 @@ impl Root {
                     ),
             )
             .into_any_element()
+    }
+}
+
+/// A biography paragraph: its text and the (byte range, artist uri) of each link.
+type BioParagraph = (String, Vec<(std::ops::Range<usize>, String)>);
+
+/// Spotify's bio HTML as paragraphs, with `<a href="spotify:...">` links kept
+/// as ranges so they can be drawn white and clicked.
+fn parse_bio(html: &str) -> Vec<BioParagraph> {
+    let unescape = |s: &str| s.replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">");
+    let mut out = Vec::new();
+    for raw in html.split('\n').map(str::trim).filter(|p| !p.is_empty()) {
+        let (mut text, mut links) = (String::new(), Vec::new());
+        let mut rest = raw;
+        while let Some(start) = rest.find("<a ") {
+            text.push_str(&unescape(&rest[..start]));
+            let tag_end = rest[start..].find('>').map(|i| start + i + 1).unwrap_or(rest.len());
+            let href = rest[start..tag_end].split("href=\"").nth(1).and_then(|h| h.split('"').next()).unwrap_or("").to_string();
+            let close = rest[tag_end..].find("</a>").map(|i| tag_end + i).unwrap_or(rest.len());
+            let label = unescape(&rest[tag_end..close]);
+            let from = text.len();
+            text.push_str(&label);
+            if href.starts_with("spotify:") {
+                links.push((from..text.len(), href));
+            }
+            rest = rest.get(close + 4..).unwrap_or("");
+        }
+        // Any other tag is dropped, keeping the spaces around it.
+        let mut in_tag = false;
+        let tail: String = rest.chars().filter(|&c| {
+            let keep = !in_tag && c != '<';
+            if c == '<' { in_tag = true } else if c == '>' && in_tag { in_tag = false; return false }
+            keep
+        }).collect();
+        text.push_str(&unescape(&tail));
+        out.push((text, links));
+    }
+    out
+}
+
+impl Root {
+    /// "Music videos": 16:9 stills, title and artist underneath.
+    fn render_music_videos(&mut self, videos: &[crate::pathfinder::Video], cx: &mut Context<Self>) -> AnyElement {
+        let mut row = div().flex().gap(px(24.));
+        let fit = (((self.main_w - 48.) + 24.) / 224.).floor().max(1.) as usize;
+        for (i, v) in videos.iter().take(fit).enumerate() {
+            let still = self.image(v.image.as_deref(), 200., cx);
+            let song = v.track.clone();
+            row = row.child(
+                div()
+                    .id(("music-video", i))
+                    .w(px(200.))
+                    .flex_none()
+                    .cursor_pointer()
+                    .flex()
+                    .flex_col()
+                    .child(match still {
+                        Some(image) => img(image).w(px(200.)).h(px(113.)).rounded(px(4.)).object_fit(ObjectFit::Cover).into_any_element(),
+                        None => div().w(px(200.)).h(px(113.)).rounded(px(4.)).bg(theme::tile()).into_any_element(),
+                    })
+                    .child(div().mt(px(8.)).truncate().text_base().child(v.title.clone()))
+                    .child(div().mt(px(4.)).truncate().text_sm().text_color(theme::subdued()).child(v.artist.clone()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(t) = song.clone() {
+                            this.play_tracks(vec![t], 0, None, cx);
+                        }
+                    })),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(div().text_2xl().font_weight(FontWeight::BOLD).child("Music videos"))
+            .child(row)
+            .into_any_element()
+    }
+
+    /// The About dialog: the gallery photo, then followers, monthly
+    /// listeners, top cities and links beside the full biography.
+    pub(super) fn render_about_dialog(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let id = self.about.clone()?;
+        let Some(Load::Ready(page)) = self.artists.get(&id) else { return None };
+        let (artist, info) = (page.artist.clone(), page.info.clone()?);
+        let photo = info.gallery_image.clone().or_else(|| pick_image(&artist.images, 1000));
+        let picture = self.image(photo.as_deref(), 768., cx);
+        let followers = artist.followers.as_ref().and_then(|f| f.total).unwrap_or(0) as u64;
+        let max_h = (f32::from(window.viewport_size().height) - 270.).max(320.);
+
+        let stat = |n: u64, label: &str| {
+            div()
+                .flex()
+                .flex_col()
+                .mb(px(40.))
+                .child(div().text_size(px(32.)).line_height(px(39.)).font_weight(FontWeight::BOLD).child(fmt_count(n)))
+                .child(div().text_sm().text_color(theme::subdued()).child(label.to_string()))
+        };
+        let mut left = div().w(px(186.)).flex_none().flex().flex_col();
+        if followers > 0 {
+            left = left.child(stat(followers, "Followers"));
+        }
+        if info.monthly_listeners > 0 {
+            left = left.child(stat(info.monthly_listeners, "Monthly Listeners"));
+        }
+        for c in info.cities.iter().take(5) {
+            left = left.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .mb(px(16.))
+                    .child(div().text_sm().font_weight(FontWeight::BOLD).child(format!("{}, {}", c.city, c.country)))
+                    .child(div().text_sm().text_color(theme::subdued()).child(format!("{} listeners", fmt_count(c.listeners)))),
+            );
+        }
+        for (i, (name, url)) in info.links.iter().enumerate() {
+            let label = match name.as_str() {
+                "TWITTER" => "X".to_string(),
+                n => {
+                    let mut c = n.to_lowercase().chars().collect::<Vec<_>>();
+                    if let Some(f) = c.first_mut() {
+                        *f = f.to_ascii_uppercase();
+                    }
+                    c.into_iter().collect()
+                }
+            };
+            let url = url.clone();
+            left = left.child(
+                div()
+                    .id(("about-link", i))
+                    .mt(px(if i == 0 { 24. } else { 0. }))
+                    .h(px(40.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .text_sm()
+                    .hover(|s| s.underline())
+                    .child(icon("link", px(20.), theme::text()))
+                    .child(label)
+                    .on_click(move |_, _, _| {
+                        open::that_in_background(url.as_str());
+                    }),
+            );
+        }
+
+        let this = cx.entity().downgrade();
+        let mut bio = div().flex_1().min_w_0().flex().flex_col().gap(px(16.));
+        for (i, (text, links)) in parse_bio(&info.bio_html).into_iter().enumerate() {
+            let highlights = links
+                .iter()
+                .map(|(r, _)| (r.clone(), gpui::HighlightStyle { color: Some(theme::text().into()), ..Default::default() }))
+                .collect::<Vec<_>>();
+            let ranges = links.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>();
+            let uris = links.iter().map(|(_, u)| u.clone()).collect::<Vec<_>>();
+            let this = this.clone();
+            bio = bio.child(
+                div().text_base().line_height(px(22.)).text_color(theme::subdued()).child(
+                    gpui::InteractiveText::new(("about-bio", i), gpui::StyledText::new(text).with_highlights(highlights)).on_click(
+                        ranges,
+                        move |ix, window, cx| {
+                            let Some(route) = uris.get(ix).and_then(|u| super::social::route_for(u)) else { return };
+                            let _ = this.update(cx, |root, cx| {
+                                root.about = None;
+                                root.navigate(route, window, cx);
+                            });
+                        },
+                    ),
+                ),
+            );
+        }
+
+        let card = div()
+            .id("about-dialog")
+            .occlude()
+            .relative()
+            .w(px(768.))
+            .max_h(px(max_h))
+            .rounded(px(8.))
+            .overflow_hidden()
+            .bg(gpui::rgb(0x282828))
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .id("about-scroll")
+                    .max_h(px(max_h))
+                    .overflow_y_scroll()
+                    .child(match picture {
+                        Some(image) => img(image).w(px(768.)).h(px(432.)).object_fit(ObjectFit::Cover).into_any_element(),
+                        None => div().w(px(768.)).h(px(432.)).bg(theme::tile()).into_any_element(),
+                    })
+                    .child(div().flex().gap(px(40.)).p(px(40.)).child(left).child(bio)),
+            )
+            .child(
+                div()
+                    .id("about-close")
+                    .absolute()
+                    .top(px(16.))
+                    .right(px(16.))
+                    .size(px(32.))
+                    .rounded_full()
+                    .bg(with_alpha(gpui::black(), 0.5))
+                    .hover(|s| s.bg(with_alpha(gpui::black(), 0.7)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .child(icon("close", px(16.), theme::text()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.about = None;
+                        cx.notify();
+                    })),
+            );
+        Some(
+            gpui::deferred(
+                div()
+                    .id("about-backdrop")
+                    .occlude()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(with_alpha(gpui::black(), 0.7))
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        this.about = None;
+                        cx.notify();
+                    }))
+                    .child(card),
+            )
+            .with_priority(20)
+            .into_any_element(),
+        )
     }
 }
 
@@ -1886,6 +2131,23 @@ mod tests {
         assert!((bar_opacity(256., 216.) - 0.5).abs() < 1e-6);
         assert_eq!(bar_opacity(400., 216.), 1.);
         assert_eq!(bar_opacity(f32::MAX, 216.), 1.);
+    }
+
+    #[test]
+    fn bio_keeps_links_as_ranges() {
+        let p = parse_bio("Like <a href=\"spotify:artist:X\">Buddy Holly</a> &amp; more.\n\nSecond.");
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0].0, "Like Buddy Holly & more.");
+        assert_eq!(&p[0].0[p[0].1[0].0.clone()], "Buddy Holly");
+        assert_eq!(p[0].1[0].1, "spotify:artist:X");
+        assert_eq!(p[1].0, "Second.");
+    }
+
+    #[test]
+    fn concert_time_reads_like_spotify() {
+        assert_eq!(concert_when("2027-02-13", "19:30"), "Sat 7:30 PM");
+        assert_eq!(concert_when("2027-06-16", "12:05"), "Wed 12:05 PM");
+        assert_eq!(concert_when("2027-06-16", ""), "Wed");
     }
 
     #[test]

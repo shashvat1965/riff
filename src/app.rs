@@ -532,6 +532,8 @@ pub struct Root {
     popup_dismissed: Option<(&'static str, Instant)>,
     pub devices: crate::ui::popup::DevicesUi,
     pub settings: crate::ui::settings::SettingsUi,
+    /// The artist whose About dialog is open.
+    pub about: Option<String>,
     /// Starts the audio engine and pumps its events; replacing it restarts playback.
     engine_task: Option<Task<()>>,
     pub drag: Option<Drag>,
@@ -605,6 +607,7 @@ impl Root {
             popup_dismissed: None,
             devices: crate::ui::popup::DevicesUi::new(),
             settings: crate::ui::settings::SettingsUi::new(cx),
+            about: None,
             engine_task: None,
             right_panel: true,
             friends_view: false,

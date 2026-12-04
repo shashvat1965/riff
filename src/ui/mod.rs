@@ -321,6 +321,11 @@ impl Root {
             }
             return;
         }
+        if self.about.is_some() && ks.key == "escape" {
+            self.about = None;
+            cx.notify();
+            return;
+        }
         let typing = self.search_focus.is_focused(window) || self.lib.input.focus_handle(cx).is_focused(window);
         if typing && !matches!((ks.key.as_str(), ks.modifiers.platform), ("k", true) | ("l", true)) {
             return;
@@ -479,6 +484,7 @@ impl Render for Root {
         let menu = self.render_menu(cx);
         let popup = self.render_popup(window, cx);
         let settings = self.render_settings(window, cx);
+        let about = self.render_about_dialog(window, cx);
         let bar = self.render_player_bar(cx).into_any_element();
 
         let root = div()
@@ -524,6 +530,7 @@ impl Render for Root {
             .children(menu)
             .children(popup)
             .children(settings)
+            .children(about)
             .into_any_element();
         if std::mem::take(&mut self.animating) {
             window.request_animation_frame();

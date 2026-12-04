@@ -419,6 +419,17 @@ pub struct Concert {
     pub festival: bool,
 }
 
+/// A music video on the artist page.
+#[derive(Clone, Debug)]
+pub struct Video {
+    pub title: String,
+    pub artist: String,
+    /// 16:9 still.
+    pub image: Option<String>,
+    /// What to play: the song the video belongs to (Riff plays audio only).
+    pub track: Option<Track>,
+}
+
 /// The artist's pinned item ("Artist pick").
 #[derive(Clone, Debug)]
 pub struct ArtistPick {
@@ -459,6 +470,12 @@ pub struct ArtistOverview {
     pub concert_count: usize,
     pub cities: Vec<City>,
     pub bio: String,
+    /// The biography as Spotify sends it: paragraphs on newlines, artist
+    /// names as `<a href="spotify:artist:...">` links.
+    pub bio_html: String,
+    /// Facebook, Instagram, ...: (name, url).
+    pub links: Vec<(String, String)>,
+    pub videos: Vec<Video>,
     /// The photo on the About card.
     pub gallery_image: Option<String>,
     pub pick: Option<ArtistPick>,
@@ -570,6 +587,31 @@ fn parse_artist_overview(a: &Value) -> Option<ArtistOverview> {
             .filter_map(|g| items(at(g, "/releases")).first().and_then(album))
             .collect(),
         bio: text(a, "/profile/biography/text").map(|b| crate::social::clean_bio(&b)).unwrap_or_default(),
+        bio_html: text(a, "/profile/biography/text").unwrap_or_default(),
+        links: items(at(a, "/profile/externalLinks"))
+            .iter()
+            .filter_map(|l| Some((text(l, "/name")?, text(l, "/url")?)))
+            .collect(),
+        videos: items(at(a, "/relatedMusicVideos"))
+            .iter()
+            .filter_map(|v| {
+                let v = unwrap(v);
+                text(v, "/uri")?;
+                let song = track(v).map(|mut t| {
+                    if let Some(audio) = text(v, "/associationsV3/audioAssociations/items/0/trackAudio/_uri") {
+                        t.id = Some(id_of(&audio));
+                        t.uri = audio;
+                    }
+                    t
+                });
+                Some(Video {
+                    title: text(v, "/name").unwrap_or_default(),
+                    artist: items(at(v, "/artists")).iter().filter_map(|a| text(a, "/profile/name")).collect::<Vec<_>>().join(", "),
+                    image: crate::api::pick_image(&sources(at(v, "/albumOfTrack/coverArt")), 400),
+                    track: song,
+                })
+            })
+            .collect(),
         artist: me,
     })
 }
