@@ -168,8 +168,17 @@ fn name_score(old: &str, new: &str) -> u32 {
 /// `fresh` that holds its values. `base` and `fresh` are the same entity
 /// fetched with the old and the new hash.
 pub fn learn(base: &Value, fresh: &Value) -> Vec<Rule> {
+    learn_with(base, fresh, None).0
+}
+
+/// `learn`, plus how many paths had a tie it couldn't break. With `reads`
+/// (the property names the web player's code reads, see `read_keys`), a tie
+/// is broken when exactly one of the tied paths ends in a key the web player
+/// actually reads: a field nobody renders is not where a rendered one went.
+pub fn learn_with(base: &Value, fresh: &Value, reads: Option<&HashSet<String>>) -> (Vec<Rule>, usize) {
     let (b, f) = (group(base), group(fresh));
     let mut rules = Vec::new();
+    let mut ambiguous = 0;
     for (p, vals) in &b {
         if f.contains_key(p) || p.ends_with("__typename") {
             continue;
@@ -199,12 +208,48 @@ pub fn learn(base: &Value, fresh: &Value) -> Vec<Rule> {
             .collect();
         scored.sort_by(|a, b| b.1.cmp(&a.1));
         match scored.as_slice() {
+            [] => {}
             [(q, _)] => rules.push(Rule { from: p.clone(), to: (*q).clone() }),
             [(q, s1), (_, s2), ..] if s1 > s2 => rules.push(Rule { from: p.clone(), to: (*q).clone() }),
-            _ => {}
+            [(_, best), ..] => {
+                let best = *best;
+                let read: Vec<&String> = scored
+                    .iter()
+                    .filter(|(_, sc)| *sc == best)
+                    .map(|(q, _)| *q)
+                    .filter(|q| reads.is_some_and(|r| q.rsplit('/').find(|s| *s != "*").is_some_and(|k| r.contains(k))))
+                    .collect();
+                match read.as_slice() {
+                    [q] => rules.push(Rule { from: p.clone(), to: (*q).clone() }),
+                    _ => ambiguous += 1,
+                }
+            }
         }
     }
-    rules
+    (rules, ambiguous)
+}
+
+/// Every property name the code reads as `x.name` or `x?.name`.
+pub fn read_keys(js: &str) -> HashSet<String> {
+    let b = js.as_bytes();
+    let mut out = HashSet::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'.' && i + 1 < b.len() && (b[i + 1].is_ascii_alphabetic() || b[i + 1] == b'_') {
+            let start = i + 1;
+            let mut j = start;
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'$') {
+                j += 1;
+            }
+            if j - start >= 2 {
+                out.insert(js[start..j].to_string());
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    out
 }
 
 // ------------------------------------------------------------------ adapt
@@ -292,6 +337,17 @@ mod tests {
         let old = json!({ "stats": { "monthlyListeners": 17_000_000 } });
         let new = json!({ "artistStats": { "monthlyListeners": 17_200_000, "followers": 4_000_000 } });
         assert_eq!(learn(&old, &new), vec![Rule { from: "stats/monthlyListeners".into(), to: "artistStats/monthlyListeners".into() }]);
+    }
+
+    #[test]
+    fn web_player_reads_break_ties() {
+        let old = json!({ "a": { "name": "X Y Z" } });
+        let new = json!({ "b": { "title": "X Y Z" }, "c": { "label": "X Y Z" } });
+        let reads = read_keys("function f(e){return e.data?.title??e.uri}");
+        assert!(reads.contains("title") && reads.contains("data") && !reads.contains("label"));
+        let (rules, amb) = learn_with(&old, &new, Some(&reads));
+        assert_eq!((rules, amb), (vec![Rule { from: "a/name".into(), to: "b/title".into() }], 0));
+        assert_eq!(learn_with(&old, &new, None).1, 1);
     }
 
     #[test]

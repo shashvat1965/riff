@@ -78,7 +78,20 @@ async fn heal_shape(social: &Social, op: &str, h: &str, data: Value) -> Value {
             let Some(base) = crate::heal::baseline(op) else { return data };
             match query_once(social, op, &base.vars, h).await {
                 Ok(fresh) => {
-                    let rules = crate::heal::learn(&base.data, &fresh);
+                    let (mut rules, ambiguous) = crate::heal::learn_with(&base.data, &fresh, None);
+                    if ambiguous > 0 {
+                        // Ties: ask the web player's code which of the tied
+                        // fields it actually reads.
+                        match web_player_js(social.http(), chunks_for(op)).await {
+                            Ok(js) => {
+                                let reads = js.iter().flat_map(|j| crate::heal::read_keys(j)).collect();
+                                let (r, left) = crate::heal::learn_with(&base.data, &fresh, Some(&reads));
+                                log::info!("pathfinder: web player broke {} of {ambiguous} ties", ambiguous - left);
+                                rules = r;
+                            }
+                            Err(e) => log::warn!("pathfinder: couldn't read the web player: {e:#}"),
+                        }
+                    }
                     log::info!("pathfinder: {op} has a new shape; {} moved fields found", rules.len());
                     for r in &rules {
                         log::info!("pathfinder:   {} -> {}", r.from, r.to);
@@ -135,7 +148,9 @@ async fn query_once(social: &Social, op: &str, vars: &Value, hash: &str) -> Resu
 
 /// Read every `"name","query","<sha256>"` from the web player's main script
 /// and the chunks that hold search and browse. Returns how many were found.
-async fn refresh_hashes(http: &reqwest::Client) -> Result<usize> {
+/// The web player's main script plus the named route chunks. Plain HTTP:
+/// no browser runs.
+async fn web_player_js(http: &reqwest::Client, chunks: &[&str]) -> Result<Vec<String>> {
     const BROWSER: &str =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
     let get = |url: String| async move {
@@ -148,12 +163,30 @@ async fn refresh_hashes(http: &reqwest::Client) -> Result<usize> {
     let html = get(WEB_PLAYER.into()).await?;
     let main = find_main_script(&html).ok_or_else(|| anyhow!("web player script not found"))?;
     let js = get(main).await?;
-    let mut found = scan_hashes(&js);
-    for url in chunk_urls(&js, CHUNKS) {
+    let mut out = Vec::new();
+    for url in chunk_urls(&js, chunks) {
         match get(url).await {
-            Ok(chunk) => found.extend(scan_hashes(&chunk)),
+            Ok(chunk) => out.push(chunk),
             Err(e) => log::warn!("pathfinder: {e:#}"),
         }
+    }
+    out.insert(0, js);
+    Ok(out)
+}
+
+/// The route chunks whose code renders `op`'s response.
+fn chunks_for(op: &str) -> &'static [&'static str] {
+    match op {
+        "queryArtistOverview" => &["xpui-routes-artist"],
+        "searchDesktop" => &["xpui-routes-search"],
+        _ => &["browse-v2", "xpui-routes-search"],
+    }
+}
+
+async fn refresh_hashes(http: &reqwest::Client) -> Result<usize> {
+    let mut found = HashMap::new();
+    for js in web_player_js(http, CHUNKS).await? {
+        found.extend(scan_hashes(&js));
     }
     if found.is_empty() {
         return Err(anyhow!("no query hashes in the web player"));
