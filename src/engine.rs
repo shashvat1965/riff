@@ -149,6 +149,15 @@ impl Engine {
         }
     }
 
+    /// Mirror Riff's repeat onto the Connect device.
+    pub fn set_repeat(&self, context: bool, track: bool) {
+        if let Inner::Soloist(b) = &self.inner {
+            b.state.lock().want_repeat = (context, track);
+            b.sol.send_pub("set_repeat_context", serde_json::json!({ "enabled": context }));
+            b.sol.send_pub("set_repeat_track", serde_json::json!({ "enabled": track }));
+        }
+    }
+
     pub fn set_volume(&self, v: f32) {
         if self.silent {
             return;
@@ -282,6 +291,15 @@ struct SolState {
     /// Riff's shuffle, mirrored onto Soloist so Spotify's own apps show it
     /// (harmless: Soloist only ever has a one-track context).
     want_shuffle: bool,
+    /// Riff's repeat (context, track), mirrored onto Soloist so Spotify's
+    /// own apps show it. With repeat-context Soloist would loop its
+    /// one-track context; the preloaded next track plays first, and a loop
+    /// that slips through anyway counts as the track ending.
+    want_repeat: (bool, bool),
+    /// Length of the current track, from Soloist's state reports.
+    duration_ms: u32,
+    /// When Riff last seeked (a jump back to 0 then isn't a loop).
+    seek_at: Option<std::time::Instant>,
     /// The next track, already in Spotify's queue for a gapless start.
     queued: Option<String>,
     /// Soloist moved into `queued` on its own: Riff's load of it must not
@@ -388,6 +406,23 @@ impl SoloistBackend {
     }
 
     fn start_track(&self, uri: &str, position_ms: u32) {
+        // A different song was picked after the next one was queued for a
+        // gapless start. Soloist can't drop it from its queue, so it would
+        // play after this one; use it up now, while the song is changing
+        // anyway (`play` with a URI doesn't touch the queue).
+        let stale = {
+            let mut st = self.state.lock();
+            match st.queued.take() {
+                Some(q) if q != uri => true,
+                other => {
+                    st.queued = other;
+                    false
+                }
+            }
+        };
+        if stale {
+            self.sol.next();
+        }
         // No `activate` first: playing a URI makes Soloist the active device
         // by itself, and activating would resume the account's previous
         // track for a moment before switching (audible).
@@ -419,6 +454,7 @@ impl SoloistBackend {
             *pos = ms;
             return;
         }
+        st.seek_at = Some(std::time::Instant::now());
         drop(st);
         self.sol.seek(ms as u64);
     }
@@ -444,6 +480,17 @@ fn uri_of(v: &Value) -> Option<String> {
 #[cfg(test)]
 mod uri_tests {
     #[test]
+    fn loop_only_counts_near_the_end_with_context_repeat() {
+        let ctx = (true, false);
+        assert!(super::is_loop(ctx, 200_000, 198_500, 400, 1.0, false));
+        assert!(!super::is_loop(ctx, 200_000, 120_000, 400, 1.0, false), "mid-track jump is a seek");
+        assert!(!super::is_loop(ctx, 200_000, 198_500, 400, 1.0, true), "Riff seeked");
+        assert!(!super::is_loop((false, false), 200_000, 198_500, 400, 1.0, false));
+        assert!(!super::is_loop((false, true), 200_000, 198_500, 400, 1.0, false), "repeat-one loops on purpose");
+        assert!(!super::is_loop(ctx, 0, 198_500, 400, 1.0, false), "length unknown");
+    }
+
+    #[test]
     fn empty_uri_is_no_track() {
         assert_eq!(super::uri_of(&serde_json::json!({"item": {"uri": ""}})), None);
         assert_eq!(
@@ -454,6 +501,12 @@ mod uri_tests {
 }
 
 /// Map one Soloist WebSocket event onto librespot-style player events.
+/// A jump from the last few seconds of the track back to its start, while
+/// repeat is on for the context only and Riff didn't seek.
+fn is_loop(repeat: (bool, bool), duration_ms: u32, was_ms: u32, now_ms: u32, speed: f64, seeked: bool) -> bool {
+    repeat == (true, false) && !seeked && speed > 0.0 && duration_ms > 0 && was_ms + 4000 >= duration_ms && now_ms < 3000
+}
+
 fn translate(v: &Value, st: &Mutex<SolState>, tx: &UnboundedSender<PlayerEvent>, cmd: &UnboundedSender<Value>) {
     let ty = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
     if log::log_enabled!(log::Level::Debug) && ty != "position_sync" {
@@ -467,8 +520,7 @@ fn translate(v: &Value, st: &Mutex<SolState>, tx: &UnboundedSender<PlayerEvent>,
         let _ = tx.send(ev);
     };
     // Shuffle / repeat changed from another Spotify app (phone, desktop)
-    // while Riff plays: take it over as Riff's own mode. Repeat is then turned
-    // back off on Soloist, which would otherwise loop its one-track context.
+    // while Riff plays: take it over as Riff's own mode.
     let quiet = s.options_quiet_until.is_some_and(|t| t > std::time::Instant::now());
     if s.active && !quiet {
         if let Some(o) = v.get("options") {
@@ -478,14 +530,12 @@ fn translate(v: &Value, st: &Mutex<SolState>, tx: &UnboundedSender<PlayerEvent>,
                     emit(PlayerEvent::ShuffleChanged { shuffle: sh });
                 }
             }
-            match o.get("repeat").and_then(|r| r.as_str()) {
-                Some(r @ ("context" | "track")) => {
-                    emit(PlayerEvent::RepeatChanged { context: r == "context", track: r == "track" });
-                    for c in ["set_repeat_context", "set_repeat_track"] {
-                        let _ = cmd.send(serde_json::json!({ "type": "command", "command": c, "enabled": false }));
-                    }
+            if let Some(r) = o.get("repeat").and_then(|r| r.as_str()) {
+                let want = (r == "context", r == "track");
+                if want != s.want_repeat {
+                    s.want_repeat = want;
+                    emit(PlayerEvent::RepeatChanged { context: want.0, track: want.1 });
                 }
-                _ => {}
             }
         }
     }
@@ -508,20 +558,19 @@ fn translate(v: &Value, st: &Mutex<SolState>, tx: &UnboundedSender<PlayerEvent>,
                     if let Some(vol) = s.want_volume {
                         let _ = cmd.send(serde_json::json!({ "type": "command", "command": "set_volume", "volume": vol }));
                     }
-                    // Riff runs its own queue, shuffle and repeat and hands
-                    // Soloist one track at a time. Soloist's own modes carry
-                    // over from whatever app used the account last; with
-                    // repeat-context on, a one-track context loops instead of
-                    // ending, so Riff's next song never comes (and Spotify's
-                    // app shows repeat on). Turn them all off.
-                    for c in ["set_repeat_context", "set_repeat_track"] {
-                        let _ = cmd.send(serde_json::json!({ "type": "command", "command": c, "enabled": false }));
-                    }
+                    // Soloist's modes carry over from whatever app used the
+                    // account last: set Riff's.
+                    let (rc, rt) = s.want_repeat;
+                    let _ = cmd.send(serde_json::json!({ "type": "command", "command": "set_repeat_context", "enabled": rc }));
+                    let _ = cmd.send(serde_json::json!({ "type": "command", "command": "set_repeat_track", "enabled": rt }));
                     let _ = cmd.send(serde_json::json!({ "type": "command", "command": "set_shuffle", "enabled": s.want_shuffle }));
                 }
             }
         }
         "playback_state" | "track_changed" => {
+            if let Some(d) = v.pointer("/item/decorations/playback/duration_ms").and_then(|d| d.as_u64()) {
+                s.duration_ms = d as u32;
+            }
             if let Some(u) = uri_of(v) {
                 let prev = s.current.replace(u.clone());
                 // Soloist moved off the track Riff asked for on its own (the
@@ -584,8 +633,23 @@ fn translate(v: &Value, st: &Mutex<SolState>, tx: &UnboundedSender<PlayerEvent>,
         }
         "position_sync" => {
             let Some(p) = v.pointer("/position/position_ms").and_then(|x| x.as_u64()) else { return };
-            s.position_ms = p as u32;
             let speed = v.pointer("/position/speed").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            // Repeat-context looped Soloist's one-track context back to the
+            // start (the gapless preload didn't happen): Riff's track ended.
+            let was = s.now_position();
+            let seeked = s.seek_at.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3));
+            if is_loop(s.want_repeat, s.duration_ms, was, p as u32, speed, seeked)
+                && s.active
+                && s.pending.is_none()
+                && s.current.is_some()
+                && s.current == s.requested
+            {
+                if let Some(track_id) = s.requested.as_deref().and_then(id) {
+                    s.synced = None;
+                    emit(PlayerEvent::EndOfTrack { play_request_id: 0, track_id });
+                }
+            }
+            s.position_ms = p as u32;
             // Buffering reports speed 0 at position 0; don't let it reset the clock.
             if speed > 0.0 || p > 0 {
                 s.synced = Some((p as u32, std::time::Instant::now(), speed));

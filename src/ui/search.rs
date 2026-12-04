@@ -41,6 +41,32 @@ pub struct Category {
     pub name: SharedString,
     pub color: Hsla,
     pub image: Option<String>,
+    /// The category's browse page (`spotify:page:...`). Without one, a click
+    /// searches for the name.
+    pub uri: Option<String>,
+}
+
+/// `0xRRGGBB` as a colour.
+pub fn rgb_hex(c: u32) -> Hsla {
+    gpui::Rgba {
+        r: ((c >> 16) & 0xff) as f32 / 255.,
+        g: ((c >> 8) & 0xff) as f32 / 255.,
+        b: (c & 0xff) as f32 / 255.,
+        a: 1.,
+    }
+    .into()
+}
+
+pub(super) fn categories_from_pathfinder(tiles: Vec<crate::pathfinder::BrowseTile>) -> Vec<Category> {
+    tiles
+        .into_iter()
+        .map(|t| Category {
+            color: t.color.map(rgb_hex).unwrap_or_else(|| category_color(&t.title)),
+            image: t.image,
+            uri: Some(t.uri),
+            name: t.title.into(),
+        })
+        .collect()
 }
 
 /// Search-page state hung off `Root`.
@@ -84,7 +110,7 @@ pub fn category_color(name: &str) -> Hsla {
 pub fn fallback_categories() -> Vec<Category> {
     FALLBACK_GENRES
         .iter()
-        .map(|n| Category { name: (*n).into(), color: category_color(n), image: None })
+        .map(|n| Category { name: (*n).into(), color: category_color(n), image: None, uri: None })
         .collect()
 }
 
@@ -95,6 +121,7 @@ fn categories_from_api(items: Vec<BrowseCategory>) -> Vec<Category> {
             color: category_color(&c.name),
             image: pick_image(&c.icons, 128),
             name: c.name.into(),
+            uri: None,
         })
         .collect()
 }
@@ -134,11 +161,20 @@ impl Root {
         }
         self.search_ui.categories = Some(Load::Loading);
         let api = self.api.clone();
+        let social = self.social.clone();
         cx.spawn(async move |this, cx| {
-            let res = rt::run(async move { api.browse_categories().await }).await;
+            let res = rt::run(async move {
+                match crate::pathfinder::browse_all(&social).await {
+                    Ok(tiles) if !tiles.is_empty() => return Ok(categories_from_pathfinder(tiles)),
+                    Ok(_) => log::warn!("browse via pathfinder: no tiles"),
+                    Err(e) => log::warn!("browse via pathfinder: {e:#}"),
+                }
+                api.browse_categories().await.map(categories_from_api)
+            })
+            .await;
             this.update(cx, |this, cx| {
                 let cats = match res {
-                    Ok(items) if !items.is_empty() => categories_from_api(items),
+                    Ok(items) if !items.is_empty() => items,
                     other => {
                         if let Err(e) = other {
                             log::info!("browse categories unavailable, using fallback: {e:#}");
@@ -228,16 +264,18 @@ impl Root {
             .into_any_element()
     }
 
-    fn render_category_tile(&mut self, ix: usize, cat: &Category, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_category_tile(&mut self, ix: usize, cat: &Category, cx: &mut Context<Self>) -> AnyElement {
         let name = cat.name.clone();
         let q = cat.name.to_string();
-        let art = self.image(cat.image.as_deref(), 100., cx).map(|image| {
+        let page = cat.uri.clone();
+        // Spotify's tile art: a cover tilted 25° and tucked into the corner.
+        let tilted = cat.image.as_deref().map(|u| crate::images::tilt_url(u, 25.));
+        let art = self.image(tilted.as_deref(), 128., cx).map(|image| {
             div()
                 .absolute()
-                .right(px(-10.))
-                .bottom(px(-6.))
-                .shadow_lg()
-                .child(cover_img(image, px(96.), px(4.), false))
+                .right(px(-22.))
+                .bottom(px(-14.))
+                .child(gpui::img(image).size(px(128.)))
         });
         div()
             .id(("category", ix))
@@ -263,7 +301,10 @@ impl Root {
                     .child(name),
             )
             .children(art)
-            .on_click(cx.listener(move |this, _, window, cx| this.run_search(&q, window, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| match &page {
+                Some(uri) => this.navigate(Route::Browse(uri.clone()), window, cx),
+                None => this.run_search(&q, window, cx),
+            }))
             .into_any_element()
     }
 

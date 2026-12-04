@@ -3,7 +3,7 @@
 
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, Focusable, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, StatefulInteractiveElement, Styled, Window, div, px, uniform_list,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px, uniform_list,
 };
 
 use super::text_input::{TextInput, TextInputEvent};
@@ -597,9 +597,12 @@ impl Root {
         let is_playing = playing_ctx && self.playback.playing;
         let route = tile.route.clone();
         let play_route = tile.route.clone();
+        let hkey: SharedString = format!("lib-row-{ix}").into();
+        let ht = self.hover_t(&hkey);
 
         let row = div()
             .id(("lib-row", ix))
+            .on_hover(self.on_hover_fade(hkey, cx))
             .w_full()
             .group("lib-row")
             .flex()
@@ -609,8 +612,8 @@ impl Root {
             .cursor_pointer()
             .when_else(
                 selected,
-                |d| d.bg(theme::highlight()).hover(|s| s.bg(theme::press())),
-                |d| d.hover(|s| s.bg(theme::row_hover())),
+                |d| d.bg(super::mix(theme::highlight(), theme::press(), ht)),
+                |d| d.bg(super::fade(theme::row_hover(), ht)),
             );
 
         let row = if compact {

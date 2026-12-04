@@ -43,6 +43,8 @@ pub enum Route {
     Episode(String),
     /// "Your Episodes": saved podcast episodes.
     Episodes,
+    /// A Browse category page (`spotify:page:...`): shelves of playlists.
+    Browse(String),
     /// "Show all" grid. Keys: recent, top-artists, playlists, albums,
     /// on-repeat, disco:<artist id>, related:<artist id>.
     Section(String),
@@ -77,6 +79,8 @@ pub enum TileKind {
     Artist,
     Show,
     Episode,
+    /// A Browse category (sub-category tiles on a category page).
+    Page,
 }
 
 #[derive(Clone)]
@@ -149,6 +153,26 @@ impl Tile {
             kind: TileKind::Episode,
         })
     }
+    pub fn browse(t: &crate::pathfinder::BrowseTile) -> Self {
+        Tile {
+            title: t.title.clone().into(),
+            subtitle: "".into(),
+            image: t.image.clone(),
+            route: Route::Browse(t.uri.clone()),
+            kind: TileKind::Page,
+        }
+    }
+    pub fn from_card(c: &crate::pathfinder::Card) -> Option<Self> {
+        use crate::pathfinder::Card;
+        Some(match c {
+            Card::Playlist(p) => Tile::mix(p),
+            Card::Album(a) => Tile::album(a),
+            Card::Artist(a) => Tile::artist(a),
+            Card::Show(s) => Tile::show(s),
+            Card::Episode(t) => return Tile::episode(t),
+            Card::Page(t) => Tile::browse(t),
+        })
+    }
     pub fn your_episodes(count: Option<usize>) -> Self {
         Tile {
             title: "Your Episodes".into(),
@@ -207,6 +231,21 @@ pub struct ArtistPage {
     pub top: Vec<Track>,
     pub albums: Vec<Album>,
     pub related: Vec<Artist>,
+    /// What only Spotify's own API has (monthly listeners, play counts,
+    /// concerts, ...). None when the page came from the Web API instead.
+    pub info: Option<crate::pathfinder::ArtistOverview>,
+}
+
+impl ArtistPage {
+    fn from_overview(o: crate::pathfinder::ArtistOverview) -> Self {
+        ArtistPage {
+            artist: o.artist.clone(),
+            top: o.top.clone(),
+            albums: dedupe_albums(o.albums.clone()),
+            related: o.related.clone(),
+            info: Some(o),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -424,6 +463,8 @@ pub struct Root {
     pub podcast_rows: Option<Load<Vec<(String, Vec<Tile>)>>>,
     /// Episode pages by id.
     pub episodes: HashMap<String, Load<Track>>,
+    /// Browse category pages by `spotify:page:` URI.
+    pub browse_pages: HashMap<String, Load<crate::pathfinder::BrowsePage>>,
     /// Episodes in Your Episodes (filled as pages that show them load).
     pub saved_episode_ids: HashSet<String>,
     /// The Lyrics page fills the main panel.
@@ -437,6 +478,8 @@ pub struct Root {
     /// Set during a render when something is mid-animation: the frame then
     /// requests the next one.
     pub animating: bool,
+    /// Hover fades: element key -> (hovered, value when it changed, when).
+    pub hover_anim: HashMap<SharedString, (bool, f32, Instant)>,
     /// Right panel open/close: (target open, eased value when it changed, when).
     pub panel_anim: (bool, f32, Instant),
     /// Main view fade-in: (what is showing, since when).
@@ -518,6 +561,7 @@ impl Root {
             home_filter: HomeFilter::default(),
             podcast_rows: None,
             episodes: HashMap::new(),
+            browse_pages: HashMap::new(),
             saved_episode_ids: HashSet::new(),
             lyrics_view: false,
             lyrics_scroll: gpui::ScrollHandle::new(),
@@ -525,6 +569,7 @@ impl Root {
             fullscreen_seen: false,
             mini: None,
             animating: false,
+            hover_anim: HashMap::new(),
             panel_anim: (false, 0., Instant::now() - Duration::from_secs(5)),
             page_anim: (String::new(), Instant::now() - Duration::from_secs(5)),
             panel_v: 0.,
@@ -745,6 +790,8 @@ impl Root {
                     this.update(cx, |this, cx| {
                         engine.set_volume(this.playback.volume);
                         engine.set_shuffle(this.playback.shuffle);
+                        let r = this.playback.repeat;
+                        engine.set_repeat(r == Repeat::Context, r == Repeat::Track);
                         this.engine = EngineState::Ready(engine);
                         crate::mark("engine ready");
                         this.on_engine_ready();
@@ -1117,6 +1164,7 @@ impl Root {
 
     pub fn navigate(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
         self.lyrics_view = false;
+        self.hover_anim.clear();
         crate::mark(&format!("navigate {route:?}"));
         if *self.route() != route {
             self.history.truncate(self.hist_idx + 1);
@@ -1142,12 +1190,14 @@ impl Root {
     pub fn back(&mut self, cx: &mut Context<Self>) {
         if self.can_back() {
             self.hist_idx -= 1;
+            self.hover_anim.clear();
             cx.notify();
         }
     }
     pub fn forward(&mut self, cx: &mut Context<Self>) {
         if self.can_forward() {
             self.hist_idx += 1;
+            self.hover_anim.clear();
             cx.notify();
         }
     }
@@ -1159,18 +1209,28 @@ impl Root {
             if !self.artists.contains_key(id) {
                 self.artists.insert(id.clone(), Load::Loading);
                 let api = self.api.clone();
+                let social = self.social.clone();
                 let id = id.clone();
                 cx.spawn(async move |this, cx| {
+                    // Spotify's own API first: one request, and the Web API no
+                    // longer gives this app followers or top tracks.
                     let res = rt::run({
                         let id = id.clone();
-                        async move { api.artist(&id).await }
+                        async move {
+                            match crate::pathfinder::artist_overview(&social, &id).await {
+                                Ok(o) => Ok(ArtistPage::from_overview(o)),
+                                Err(e) => {
+                                    log::warn!("artist {id} via pathfinder: {e:#}; using the Web API");
+                                    let (artist, top, albums, related) = api.artist(&id).await?;
+                                    Ok(ArtistPage { artist, top, albums: dedupe_albums(albums), related, info: None })
+                                }
+                            }
+                        }
                     })
                     .await;
                     this.update(cx, |this, cx| {
                         let page = match res {
-                            Ok((artist, top, albums, related)) => {
-                                Load::Ready(ArtistPage { artist, top, albums: dedupe_albums(albums), related })
-                            }
+                            Ok(p) => Load::Ready(p),
                             Err(e) => Load::Failed(format!("{e:#}")),
                         };
                         this.artists.insert(id.clone(), page);
@@ -1552,6 +1612,7 @@ impl Root {
             return;
         }
         let api = self.api.clone();
+        let social = self.social.clone();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(250)).await;
             let stale = this.update(cx, |this, _| this.search_seq != seq).unwrap_or(true);
@@ -1565,7 +1626,16 @@ impl Root {
                 cx.notify();
             })
             .ok();
-            let res = rt::run(async move { api.search(&q).await }).await;
+            let res = rt::run(async move {
+                match crate::pathfinder::search(&social, &q).await {
+                    Ok(r) => Ok(r),
+                    Err(e) => {
+                        log::warn!("search via pathfinder: {e:#}; using the Web API");
+                        api.search(&q).await
+                    }
+                }
+            })
+            .await;
             this.update(cx, |this, cx| {
                 if this.search_seq == seq {
                     this.search = Some(match res {
@@ -1808,7 +1878,16 @@ impl Root {
             Repeat::Context => Repeat::Track,
             Repeat::Track => Repeat::Off,
         };
+        self.mirror_repeat();
         cx.notify();
+    }
+
+    /// Show Riff's repeat in Spotify's own apps.
+    fn mirror_repeat(&self) {
+        if let Some(e) = self.engine() {
+            let r = self.playback.repeat;
+            e.set_repeat(r == Repeat::Context, r == Repeat::Track);
+        }
     }
 
     pub fn toggle_like(&mut self, track_id: String, cx: &mut Context<Self>) {

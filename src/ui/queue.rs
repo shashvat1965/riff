@@ -32,8 +32,12 @@ impl Root {
     ) -> gpui::AnyElement {
         let cover = self.cover(track.image(64).as_deref(), px(40.), px(4.), false, cx);
         let title_color = if current { theme::green() } else { theme::text() };
+        let id: gpui::SharedString = id.into();
+        let hkey: gpui::SharedString = format!("{id}-{ix}").into();
+        let ht = self.hover_t(&hkey);
         div()
-            .id((id.into(), ix))
+            .id((id, ix))
+            .on_hover(self.on_hover_fade(hkey, cx))
             .flex()
             .items_center()
             .gap_3()
@@ -41,7 +45,7 @@ impl Root {
             .py_1()
             .rounded_md()
             .cursor_pointer()
-            .hover(|s| s.bg(theme::row_hover()))
+            .bg(super::fade(theme::row_hover(), ht))
             .child(cover)
             .child(
                 div()

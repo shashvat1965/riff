@@ -67,7 +67,8 @@ impl Images {
         self.entries.insert(key.clone(), Entry::Loading);
         self.inflight += 1;
         let api = self.api.clone();
-        let url_owned = url.to_string();
+        let (fetch_url, tilt) = split_tilt(url);
+        let url_owned = fetch_url.to_string();
         let fetch = rt::run(async move {
             let bytes = match disk_read(&url_owned).await {
                 Some(b) => {
@@ -84,7 +85,7 @@ impl Images {
             // A few decodes at a time: each full-size cover briefly needs a
             // couple of MB, and ninety at once spiked memory past 250 MB.
             let _slot = decode_slots().acquire().await?;
-            tokio::task::spawn_blocking(move || decode(&bytes, cap)).await?
+            tokio::task::spawn_blocking(move || decode(&bytes, cap, tilt)).await?
         });
         let url_key = url.to_string();
         cx.spawn(async move |this, cx| {
@@ -194,6 +195,83 @@ fn disk_write(url: &str, bytes: &[u8]) {
 }
 
 /// Pixel cap (longest side) for an image shown `size_pt` points wide.
+/// Asks for a copy turned by some degrees, with rounded corners and a clear
+/// background (the Browse tiles' tilted art): `tilt_url(url, 25.)`. gpui
+/// can't rotate an image as it draws, so the pixels are turned once here.
+pub fn tilt_url(url: &str, degrees: f32) -> String {
+    format!("{url}#tilt={degrees}")
+}
+
+fn split_tilt(url: &str) -> (&str, Option<f32>) {
+    match url.rsplit_once("#tilt=") {
+        Some((base, deg)) => (base, deg.parse().ok()),
+        None => (url, None),
+    }
+}
+
+/// `src` turned clockwise by `deg`, on a transparent canvas just big enough,
+/// corners rounded a little first. Bilinear, on premultiplied alpha so the
+/// edges don't darken.
+fn tilted(src: &image::RgbaImage, deg: f32) -> image::RgbaImage {
+    let (w, h) = (src.width() as f32, src.height() as f32);
+    let radius = w.min(h) * 0.04;
+    let (sin, cos) = deg.to_radians().sin_cos();
+    let nw = (w * cos.abs() + h * sin.abs()).ceil() as u32;
+    let nh = (w * sin.abs() + h * cos.abs()).ceil() as u32;
+    let mut out = image::RgbaImage::new(nw, nh);
+    // Premultiplied source pixel, transparent outside and in the corners.
+    let px = |x: i64, y: i64| -> [f32; 4] {
+        if x < 0 || y < 0 || x >= src.width() as i64 || y >= src.height() as i64 {
+            return [0.; 4];
+        }
+        let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+        let cx = fx.clamp(radius, w - radius);
+        let cy = fy.clamp(radius, h - radius);
+        let d = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt();
+        let corner = (radius + 0.5 - d).clamp(0., 1.);
+        let p = src.get_pixel(x as u32, y as u32).0;
+        let a = p[3] as f32 / 255. * corner;
+        [p[0] as f32 * a, p[1] as f32 * a, p[2] as f32 * a, a]
+    };
+    let (ox, oy) = (nw as f32 / 2., nh as f32 / 2.);
+    for y in 0..nh {
+        for x in 0..nw {
+            let (dx, dy) = (x as f32 + 0.5 - ox, y as f32 + 0.5 - oy);
+            let sx = cos * dx + sin * dy + w / 2. - 0.5;
+            let sy = -sin * dx + cos * dy + h / 2. - 0.5;
+            let (x0, y0) = (sx.floor(), sy.floor());
+            let (tx, ty) = (sx - x0, sy - y0);
+            let (x0, y0) = (x0 as i64, y0 as i64);
+            let mut acc = [0f32; 4];
+            for (xx, yy, wgt) in [
+                (x0, y0, (1. - tx) * (1. - ty)),
+                (x0 + 1, y0, tx * (1. - ty)),
+                (x0, y0 + 1, (1. - tx) * ty),
+                (x0 + 1, y0 + 1, tx * ty),
+            ] {
+                let p = px(xx, yy);
+                for i in 0..4 {
+                    acc[i] += p[i] * wgt;
+                }
+            }
+            let a = acc[3];
+            if a > 0.001 {
+                out.put_pixel(
+                    x,
+                    y,
+                    image::Rgba([
+                        (acc[0] / a).round().clamp(0., 255.) as u8,
+                        (acc[1] / a).round().clamp(0., 255.) as u8,
+                        (acc[2] / a).round().clamp(0., 255.) as u8,
+                        (a * 255.).round() as u8,
+                    ]),
+                );
+            }
+        }
+    }
+    out
+}
+
 fn size_bucket(size_pt: f32) -> u32 {
     match (size_pt * 2.0).ceil() as u32 {
         0..=128 => 128,
@@ -205,11 +283,14 @@ fn size_bucket(size_pt: f32) -> u32 {
 
 /// Decode, shrink to `cap` px on the longest side, and convert to the BGRA
 /// frame gpui uploads; also returns the tint colour for page headers.
-fn decode(bytes: &[u8], cap: u32) -> anyhow::Result<(RenderImage, Hsla)> {
+fn decode(bytes: &[u8], cap: u32, tilt: Option<f32>) -> anyhow::Result<(RenderImage, Hsla)> {
     let img = image::load_from_memory(bytes)?;
     let img = if img.width().max(img.height()) > cap { img.resize(cap, cap, image::imageops::FilterType::Triangle) } else { img };
     let color = average_color(&img);
     let mut data = img.into_rgba8();
+    if let Some(deg) = tilt {
+        data = tilted(&data, deg);
+    }
     for p in data.chunks_exact_mut(4) {
         p.swap(0, 2);
     }
@@ -245,3 +326,19 @@ fn average_color(img: &image::DynamicImage) -> Hsla {
     hsla
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tilt_turns_on_a_clear_canvas() {
+        let src = image::RgbaImage::from_pixel(100, 100, image::Rgba([200, 10, 10, 255]));
+        let out = tilted(&src, 25.);
+        assert!(out.width() > 125 && out.width() < 135, "{}", out.width());
+        assert_eq!(out.get_pixel(out.width() / 2, out.height() / 2).0, [200, 10, 10, 255]);
+        assert_eq!(out.get_pixel(0, 0).0[3], 0);
+        assert_eq!(split_tilt(&tilt_url("https://x/y", 25.)), ("https://x/y", Some(25.)));
+        assert_eq!(split_tilt("https://x/y"), ("https://x/y", None));
+    }
+}

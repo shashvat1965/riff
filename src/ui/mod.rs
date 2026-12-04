@@ -532,6 +532,51 @@ impl Render for Root {
     }
 }
 
+const HOVER_SECS: f32 = 0.14;
+
+/// `c` at `t` of its opacity (a hover colour fading in over nothing).
+pub fn fade(c: impl Into<gpui::Hsla>, t: f32) -> gpui::Hsla {
+    let c: gpui::Hsla = c.into();
+    gpui::Hsla { a: c.a * t, ..c }
+}
+
+/// From `a` to `b` by `t`, in RGB.
+pub fn mix(a: impl Into<gpui::Hsla>, b: impl Into<gpui::Hsla>, t: f32) -> gpui::Hsla {
+    let (x, y) = (gpui::Rgba::from(a.into()), gpui::Rgba::from(b.into()));
+    let l = |p: f32, q: f32| p + (q - p) * t;
+    gpui::Rgba { r: l(x.r, y.r), g: l(x.g, y.g), b: l(x.b, y.b), a: l(x.a, y.a) }.into()
+}
+
+impl Root {
+    /// How hovered the element `key` is, 0..=1. Hover styles in gpui snap;
+    /// this eases in and out over 140 ms like Spotify's, and turns around
+    /// smoothly from wherever it is. Pair with [`Root::on_hover_fade`].
+    pub fn hover_t(&mut self, key: &str) -> f32 {
+        let Some(&(on, from, at)) = self.hover_anim.get(key) else { return 0. };
+        let t = (at.elapsed().as_secs_f32() / HOVER_SECS).min(1.);
+        let to = if on { 1. } else { 0. };
+        if t < 1. {
+            self.animating = true;
+        } else if !on {
+            self.hover_anim.remove(key);
+        }
+        from + (to - from) * ease_out_cubic(t)
+    }
+
+    /// Record hover changes of `key` for [`Root::hover_t`].
+    pub fn on_hover_fade(
+        &self,
+        key: SharedString,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(&bool, &mut Window, &mut gpui::App) + 'static {
+        cx.listener(move |this, hovered: &bool, _, cx| {
+            let now = this.hover_t(&key);
+            this.hover_anim.insert(key.clone(), (*hovered, now, std::time::Instant::now()));
+            cx.notify();
+        })
+    }
+}
+
 fn ease_out_cubic(t: f32) -> f32 {
     1. - (1. - t.clamp(0., 1.)).powi(3)
 }
@@ -588,6 +633,7 @@ impl Root {
             Route::Home => matches!(self.home, crate::app::Load::Loading),
             Route::Artist(id) => !matches!(self.artists.get(id), Some(crate::app::Load::Ready(_))),
             Route::Episode(id) => !matches!(self.episodes.get(id), Some(crate::app::Load::Ready(_))),
+            Route::Browse(uri) => !matches!(self.browse_pages.get(uri), Some(crate::app::Load::Ready(_))),
             r => match r.collection_key() {
                 Some(k) => !matches!(self.collections.get(&k), Some(crate::app::Load::Ready(_))),
                 None => false,

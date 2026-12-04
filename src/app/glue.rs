@@ -25,6 +25,7 @@ pub fn route_key(route: &Route) -> String {
         Route::Show(id) => format!("show:{id}"),
         Route::Episode(id) => format!("episode:{id}"),
         Route::Episodes => "episodes".into(),
+        Route::Browse(uri) => format!("browse:{uri}"),
         // A "Show all" grid is never a playback context; restore to Home.
         Route::Section(_) => "home".into(),
     }
@@ -44,6 +45,7 @@ pub fn route_from_key(key: &str) -> Option<Route> {
         Some(("artist", id)) => Route::Artist(id.into()),
         Some(("show", id)) => Route::Show(id.into()),
         Some(("episode", id)) => Route::Episode(id.into()),
+        Some(("browse", uri)) => Route::Browse(uri.into()),
         _ => return None,
     })
 }

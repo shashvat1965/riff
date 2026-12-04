@@ -221,6 +221,7 @@ impl Root {
             Route::Artist(id) => self.render_artist(&id, cx),
             Route::Section(key) => self.render_section(&key, cx),
             Route::Episode(id) => self.render_episode_page(&id, cx),
+            Route::Browse(uri) => self.render_browse_page(&uri, cx),
             route => self.render_collection_page(&route, cx),
         }
     }
@@ -421,8 +422,11 @@ impl Root {
         let playing = self.playback.is_current_context(&tile.route) && self.playback.playing;
         let route = tile.route.clone();
         let play = tile.route.clone();
+        let hkey: SharedString = format!("shortcut-{ix}").into();
+        let ht = self.hover_t(&hkey);
         div()
             .id(("shortcut", ix))
+            .on_hover(self.on_hover_fade(hkey, cx))
             .group("shortcut")
             .flex_1()
             .min_w_0()
@@ -434,8 +438,7 @@ impl Root {
             .pr_3()
             .rounded(px(4.))
             .overflow_hidden()
-            .bg(theme::tile())
-            .hover(|s| s.bg(theme::tile_hover()))
+            .bg(super::mix(theme::tile(), theme::tile_hover(), ht))
             .cursor_pointer()
             .child(div().flex_none().overflow_hidden().child(cover))
             .child(
@@ -503,19 +506,25 @@ impl Root {
     pub fn render_card_w(&mut self, ix: usize, tile: Tile, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let size = px(width - 24.);
         let artist = tile.kind == TileKind::Artist;
+        let playable = tile.kind != TileKind::Page;
         let cover = self.tile_cover(&tile, size, px(6.), cx);
         let playing = self.playback.is_current_context(&tile.route) && self.playback.playing;
         let route = tile.route.clone();
         let play = tile.route.clone();
+        let hkey: SharedString = format!("card-{ix}").into();
+        let ht = self.hover_t(&hkey);
+        // Spotify's play button fades in and rises a little as you hover.
+        let reveal = if playing { 1. } else if playable { ht } else { 0. };
         div()
             .id(("card", ix))
+            .on_hover(self.on_hover_fade(hkey, cx))
             .group("card")
             .w(px(width))
             .flex_none()
             .p_3()
             .rounded_md()
             .cursor_pointer()
-            .hover(|s| s.bg(theme::card_hover()))
+            .bg(super::fade(theme::card_hover(), ht))
             .flex()
             .flex_col()
             .gap_3()
@@ -527,9 +536,8 @@ impl Root {
                         div()
                             .absolute()
                             .right(px(8.))
-                            .bottom(px(8.))
-                            .opacity(if playing { 1. } else { 0. })
-                            .group_hover("card", |s| s.opacity(1.))
+                            .bottom(px(8. * reveal))
+                            .opacity(reveal)
                             .child(big_play(("card-play", ix), px(48.), playing).on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     cx.stop_propagation();
@@ -942,6 +950,13 @@ impl Root {
             RowSource::ArtistTop(id) => format!("top-{id}").into(),
             RowSource::Search | RowSource::SearchEpisodes => "search-row".into(),
         };
+        let plays = match &source {
+            RowSource::ArtistTop(aid) => match self.artists.get(aid) {
+                Some(Load::Ready(p)) => p.info.as_ref().and_then(|i| i.playcounts.get(&track.uri)).map(|n| fmt_count(*n)),
+                _ => None,
+            },
+            _ => None,
+        };
         let src_dbl = source.clone();
         let src_btn = source.clone();
         let track_id = track.id.clone();
@@ -968,8 +983,11 @@ impl Root {
             );
         }
 
+        let hkey: SharedString = format!("{id_prefix}-{ix}").into();
+        let ht = self.hover_t(&hkey);
         div()
             .id((id_prefix.clone(), ix))
+            .on_hover(self.on_hover_fade(hkey, cx))
             .group("track-row")
             .h(px(56.))
             .mx_6()
@@ -978,7 +996,7 @@ impl Root {
             .items_center()
             .gap_4()
             .rounded_md()
-            .hover(|s| s.bg(theme::row_hover()))
+            .bg(super::fade(theme::row_hover(), ht))
             .child(
                 div()
                     .w(px(24.))
@@ -1094,6 +1112,18 @@ impl Root {
                         .child(added.clone()),
                 )
             })
+            .when_some(plays, |d, plays| {
+                d.child(
+                    div()
+                        .w(px(160.))
+                        .flex_none()
+                        .flex()
+                        .justify_end()
+                        .text_sm()
+                        .text_color(theme::subdued())
+                        .child(plays),
+                )
+            })
             .child(
                 div()
                     .w(px(96.))
@@ -1169,8 +1199,8 @@ impl Root {
         if !self.artists.contains_key(id) {
             self.ensure_loaded(&Route::Artist(id.to_string()), false, cx);
         }
-        let (artist, top, albums, related) = match self.artists.get(id) {
-            Some(Load::Ready(p)) => (p.artist.clone(), p.top.clone(), p.albums.clone(), p.related.clone()),
+        let (artist, top, albums, related, info) = match self.artists.get(id) {
+            Some(Load::Ready(p)) => (p.artist.clone(), p.top.clone(), p.albums.clone(), p.related.clone(), p.info.clone()),
             Some(Load::Failed(e)) => return centered_message("Couldn't load this artist", Some(e.clone())),
             _ => return skeleton::artist_page(),
         };
@@ -1179,8 +1209,16 @@ impl Root {
             (ui.scroll.clone(), ui.expanded, ui.filter)
         };
         let image = pick_image(&artist.images, 640);
-        let color = header_color(self.image_color(image.as_deref(), cx));
-        let banner_image = self.image(image.as_deref(), self.main_w, cx);
+        let header = info.as_ref().and_then(|i| i.header_image.clone()).or(image.clone());
+        let color = header_color(self.image_color(header.as_deref(), cx));
+        let banner_image = self.image(header.as_deref(), self.main_w, cx);
+        // Spotify's app shows monthly listeners under the name; followers
+        // only when that isn't known.
+        let audience = match &info {
+            Some(i) if i.monthly_listeners > 0 => format!("{} monthly listeners", fmt_count(i.monthly_listeners)),
+            _ => String::new(),
+        };
+        let verified = info.as_ref().map(|i| i.verified).unwrap_or(true);
         let route = Route::Artist(id.to_string());
         let playing = self.playback.is_current_context(&route) && self.playback.playing;
         let followers = artist.followers.as_ref().and_then(|f| f.total).unwrap_or(0);
@@ -1235,16 +1273,18 @@ impl Root {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(verified_badge(24.))
-                            .child("Verified Artist"),
-                    )
+                    .when(verified, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(verified_badge(24.))
+                                .child("Verified Artist"),
+                        )
+                    })
                     .child(
                         div()
                             .text_size(name_size)
@@ -1253,7 +1293,11 @@ impl Root {
                             .line_clamp(1)
                             .child(artist.name.clone()),
                     )
-                    .child(div().text_base().child(format!("{} followers", fmt_count(followers as u64)))),
+                    .child(div().text_base().child(if audience.is_empty() {
+                        if followers > 0 { format!("{} followers", fmt_count(followers as u64)) } else { String::new() }
+                    } else {
+                        audience.clone()
+                    })),
             );
 
         let shown = if expanded { 10 } else { 5 };
@@ -1283,7 +1327,12 @@ impl Root {
 
         // Discography with filter chips.
         let kind_of = |a: &crate::api::Album| a.album_type.clone().unwrap_or_default();
-        let tiles: Vec<Tile> = albums
+        let popular_releases = info.as_ref().map(|i| i.popular.clone()).filter(|p| !p.is_empty());
+        let disco_source = match (&popular_releases, filter) {
+            (Some(p), DiscoFilter::Popular) => p.clone(),
+            _ => albums.clone(),
+        };
+        let tiles: Vec<Tile> = disco_source
             .iter()
             .filter(|a| match filter {
                 DiscoFilter::Popular => true,
@@ -1314,6 +1363,9 @@ impl Root {
             let show_all = (tiles.len() > cards_that_fit(self.main_w)).then(|| Route::Section(format!("related:{id}")));
             self.render_card_row(60, "Fans also like", &tiles, show_all, cx)
         });
+
+        let on_tour = info.as_ref().filter(|i| !i.concerts.is_empty()).map(|i| render_on_tour(&i.concerts));
+        let about = info.clone().map(|i| self.render_artist_about(&artist, &i, cx));
 
         let play_route = route.clone();
         let content = div()
@@ -1377,8 +1429,10 @@ impl Root {
                     .px_6()
                     .pt_8()
                     .pb_10()
+                    .children(on_tour)
                     .children(discography)
-                    .children(fans),
+                    .children(fans)
+                    .children(about),
             );
 
         let mut page = div().relative().size_full().child(content);
@@ -1386,6 +1440,253 @@ impl Root {
             page = page.child(self.sticky_bar("artist-sticky-play", artist.name.clone().into(), color, t, route, cx));
         }
         page.into_any_element()
+    }
+}
+
+impl Root {
+    /// Load a Browse category page once.
+    fn ensure_browse_page(&mut self, uri: &str, cx: &mut Context<Self>) {
+        if self.browse_pages.contains_key(uri) {
+            return;
+        }
+        self.browse_pages.insert(uri.to_string(), Load::Loading);
+        let social = self.social.clone();
+        let key = uri.to_string();
+        cx.spawn(async move |this, cx| {
+            let res = crate::rt::run({
+                let key = key.clone();
+                async move { crate::pathfinder::browse_page(&social, &key).await }
+            })
+            .await;
+            this.update(cx, |this, cx| {
+                let page = match res {
+                    Ok(p) => Load::Ready(p),
+                    Err(e) => Load::Failed(format!("{e:#}")),
+                };
+                this.browse_pages.insert(key, page);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// A Browse category (Pop, Podcasts, ...): its colour, title and shelves.
+    fn render_browse_page(&mut self, uri: &str, cx: &mut Context<Self>) -> AnyElement {
+        self.ensure_browse_page(uri, cx);
+        let page = match self.browse_pages.get(uri) {
+            Some(Load::Ready(p)) => p.clone(),
+            Some(Load::Failed(e)) => return centered_message("Couldn't load this page", Some(e.clone())),
+            _ => return skeleton::card_rows(3),
+        };
+        let color = page.color.map(super::search::rgb_hex).unwrap_or_else(|| header_color(None));
+        let title_size = px(((self.main_w - 48.) / (page.title.chars().count().max(1) as f32 * 0.62)).clamp(36., 96.));
+        let mut shelves = div().flex().flex_col().gap_8().px_6().pt_6().pb_10();
+        for (i, shelf) in page.shelves.iter().enumerate() {
+            let tiles: Vec<Tile> = shelf.cards.iter().filter_map(Tile::from_card).collect();
+            if tiles.is_empty() {
+                continue;
+            }
+            if tiles.iter().all(|t| t.kind == TileKind::Page) {
+                // Sub-categories: coloured tiles like Browse all.
+                let mut grid = div().flex().flex_wrap().gap_4();
+                for (j, card) in shelf.cards.iter().enumerate() {
+                    if let crate::pathfinder::Card::Page(t) = card {
+                        let cat = super::search::Category {
+                            name: t.title.clone().into(),
+                            color: t.color.map(super::search::rgb_hex).unwrap_or_else(|| super::search::category_color(&t.title)),
+                            image: t.image.clone(),
+                            uri: Some(t.uri.clone()),
+                        };
+                        grid = grid.child(self.render_category_tile(1000 + i * 100 + j, &cat, cx));
+                    }
+                }
+                for _ in 0..8 {
+                    grid = grid.child(div().h(px(0.)).flex_grow().flex_basis(px(180.)).min_w(px(180.)));
+                }
+                shelves = shelves.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_4()
+                        .child(div().text_2xl().font_weight(FontWeight::BOLD).child(shelf.title.clone()))
+                        .child(grid),
+                );
+            } else {
+                shelves = shelves.child(self.render_card_row(700 + i, &shelf.title, &tiles, None, cx));
+            }
+        }
+        div()
+            .id(SharedString::from(format!("browse-page-{uri}")))
+            .size_full()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .h(px(240.))
+                    .flex()
+                    .items_end()
+                    .px_6()
+                    .pb_6()
+                    .bg(linear_gradient(
+                        180.,
+                        linear_color_stop(color, 0.),
+                        linear_color_stop(darken(color, 0.5), 1.),
+                    ))
+                    .child(
+                        div()
+                            .text_size(title_size)
+                            .line_height(title_size * 1.05)
+                            .font_weight(FontWeight::BLACK)
+                            .line_clamp(1)
+                            .child(page.title.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .bg(linear_gradient(
+                        180.,
+                        linear_color_stop(with_alpha(darken(color, 0.5), 0.5), 0.),
+                        linear_color_stop(theme::surface(), 1.),
+                    ))
+                    .child(shelves),
+            )
+            .into_any_element()
+    }
+}
+
+/// "On tour": the next few concerts, date block on the left like Spotify's app.
+fn render_on_tour(concerts: &[crate::pathfinder::Concert]) -> AnyElement {
+    const MONTHS: [&str; 12] = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
+    let mut list = div().flex().flex_col().gap_1();
+    for c in concerts.iter().take(5) {
+        let mut parts = c.date.split('-');
+        let (_y, m, d) = (parts.next(), parts.next(), parts.next());
+        let month = m.and_then(|m| m.parse::<usize>().ok()).and_then(|m| MONTHS.get(m.wrapping_sub(1))).copied().unwrap_or("");
+        let day = d.and_then(|d| d.parse::<u32>().ok()).map(|d| d.to_string()).unwrap_or_default();
+        let place = if c.venue.is_empty() { c.city.clone() } else { format!("{} • {}", c.venue, c.city) };
+        list = list.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_4()
+                .p_2()
+                .rounded_md()
+                .child(
+                    div()
+                        .w(px(56.))
+                        .h(px(56.))
+                        .flex_none()
+                        .rounded_md()
+                        .bg(theme::tile())
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(theme::subdued()).child(month))
+                        .child(div().text_xl().font_weight(FontWeight::BOLD).child(day)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .child(div().truncate().text_base().font_weight(FontWeight::MEDIUM).child(if c.festival {
+                            format!("{} (festival)", c.title)
+                        } else {
+                            c.title.clone()
+                        }))
+                        .child(div().truncate().text_sm().text_color(theme::subdued()).child(place)),
+                ),
+        );
+    }
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(div().text_2xl().font_weight(FontWeight::BOLD).child("On tour"))
+        .child(list)
+        .into_any_element()
+}
+
+impl Root {
+    /// "About": photo, bio, monthly listeners, followers and top cities.
+    fn render_artist_about(
+        &mut self,
+        artist: &crate::api::Artist,
+        info: &crate::pathfinder::ArtistOverview,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let photo = pick_image(&artist.images, 640);
+        let picture = self.image(photo.as_deref(), 640., cx).map(|image| {
+            img(image).w_full().h(px(320.)).object_fit(ObjectFit::Cover)
+        });
+        let followers = artist.followers.as_ref().and_then(|f| f.total).unwrap_or(0) as u64;
+        let mut stats = div().flex().flex_col().gap_4().flex_none().w(px(220.));
+        if followers > 0 {
+            stats = stats.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(div().text_2xl().font_weight(FontWeight::BOLD).child(fmt_count(followers)))
+                    .child(div().text_sm().text_color(theme::subdued()).child("Followers")),
+            );
+        }
+        if info.monthly_listeners > 0 {
+            stats = stats.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(div().text_2xl().font_weight(FontWeight::BOLD).child(fmt_count(info.monthly_listeners)))
+                    .child(div().text_sm().text_color(theme::subdued()).child("Monthly Listeners")),
+            );
+        }
+        for c in info.cities.iter().take(5) {
+            stats = stats.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(div().text_base().font_weight(FontWeight::BOLD).child(format!("{}, {}", c.city, c.country)))
+                    .child(div().text_sm().text_color(theme::subdued()).child(format!("{} listeners", fmt_count(c.listeners)))),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(div().text_2xl().font_weight(FontWeight::BOLD).child("About"))
+            .child(
+                div()
+                    .max_w(px(820.))
+                    .rounded_lg()
+                    .overflow_hidden()
+                    .bg(theme::tile())
+                    .children(picture)
+                    .child(
+                        div()
+                            .flex()
+                            .gap_8()
+                            .p_6()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_3()
+                                    .when(info.world_rank > 0, |d| {
+                                        d.child(
+                                            div()
+                                                .text_base()
+                                                .font_weight(FontWeight::BOLD)
+                                                .child(format!("#{} in the world", info.world_rank)),
+                                        )
+                                    })
+                                    .child(div().text_base().text_color(theme::subdued()).line_clamp(8).child(info.bio.clone())),
+                            )
+                            .child(stats),
+                    ),
+            )
+            .into_any_element()
     }
 }
 

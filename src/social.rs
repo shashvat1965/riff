@@ -83,6 +83,10 @@ pub struct Social {
 }
 
 impl Social {
+    pub(crate) fn http(&self) -> &reqwest::Client {
+        &self.http
+    }
+
     pub fn new(http: reqwest::Client) -> Self {
         Self {
             http,
@@ -112,7 +116,7 @@ impl Social {
         Ok(session)
     }
 
-    async fn token(&self) -> Result<String> {
+    pub(crate) async fn token(&self) -> Result<String> {
         let session = self.session().await?;
         Ok(session.login5().auth_token().await?.access_token)
     }
@@ -499,3 +503,4 @@ mod tests {
         assert_eq!(f.track.artist.name, "R");
     }
 }
+
