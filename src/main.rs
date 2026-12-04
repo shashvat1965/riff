@@ -6,6 +6,7 @@ mod engine;
 mod images;
 mod media;
 mod menus;
+mod heal;
 mod pathfinder;
 mod persist;
 mod rt;

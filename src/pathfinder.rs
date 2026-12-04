@@ -61,6 +61,42 @@ fn hash(op: &str) -> Option<String> {
 
 /// Run a persisted query and return its `data`.
 pub async fn query(social: &Social, op: &str, vars: Value) -> Result<Value> {
+    let data = query_raw(social, op, vars).await?;
+    let h = hash(op).unwrap_or_default();
+    Ok(heal_shape(social, op, &h, data).await)
+}
+
+/// Rewrite a response from a hash Riff wasn't built against into the shape
+/// its parsers know (see `heal`). Learns the rules once per hash.
+async fn heal_shape(social: &Social, op: &str, h: &str, data: Value) -> Value {
+    if DEFAULT_HASHES.iter().any(|(o, d)| *o == op && *d == h) {
+        return data;
+    }
+    let rules = match crate::heal::rules_for(op, h) {
+        Some(r) => r,
+        None => {
+            let Some(base) = crate::heal::baseline(op) else { return data };
+            match query_once(social, op, &base.vars, h).await {
+                Ok(fresh) => {
+                    let rules = crate::heal::learn(&base.data, &fresh);
+                    log::info!("pathfinder: {op} has a new shape; {} moved fields found", rules.len());
+                    for r in &rules {
+                        log::info!("pathfinder:   {} -> {}", r.from, r.to);
+                    }
+                    crate::heal::save_rules(op, h, rules.clone());
+                    rules
+                }
+                Err(e) => {
+                    log::warn!("pathfinder: couldn't fetch the {op} baseline: {e:#}");
+                    return data;
+                }
+            }
+        }
+    };
+    crate::heal::adapt(data, &rules)
+}
+
+async fn query_raw(social: &Social, op: &str, vars: Value) -> Result<Value> {
     let h = hash(op).ok_or_else(|| anyhow!("no hash for {op}"))?;
     match query_once(social, op, &vars, &h).await {
         Err(e) if e.to_string().contains("PersistedQueryNotFound") && !REFRESHED.swap(true, Ordering::SeqCst) => {
