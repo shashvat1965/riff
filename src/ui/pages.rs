@@ -1,6 +1,5 @@
 //! Main view pages: Home, playlist/album/Liked Songs, artist, search.
 
-use chrono::Timelike;
 use gpui::{
     AnyElement, Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ObjectFit, ParentElement,
     SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage, Window, div, img, linear_color_stop,
@@ -49,9 +48,12 @@ const HEADER_H: f32 = 340.;
 /// Play/shuffle row under a collection header (24 + 56 + 24).
 const ACTION_H: f32 = 104.;
 const BANNER_H: f32 = 380.;
-const CARD_W: f32 = 184.;
-const CARD_MIN_W: f32 = 176.;
-const CARD_GAP: f32 = 4.;
+/// Card shelves: columns at least 180 wide with 12px gutters; each card
+/// spreads 12px into the gutters, so the stride is 192 at its narrowest.
+const CARD_COL_MIN: f32 = 180.;
+const CARD_GUTTER: f32 = 12.;
+/// Section heading row (title sits on its bottom edge, "Show all" at right).
+const HEADING_H: f32 = 48.;
 const PAGE_PAD: f32 = 24.;
 /// How many cards a "Show all" grid renders at most.
 const GRID_CAP: usize = 120;
@@ -64,36 +66,31 @@ fn darken(c: Hsla, by: f32) -> Hsla {
     Hsla { l: (c.l * by).max(0.04), ..c }
 }
 
+/// `c` under a black layer of opacity `by`, as CSS paints `rgba(0,0,0,by)` over it.
+fn shade(c: Hsla, by: f32) -> Hsla {
+    super::mix(c, gpui::black(), by)
+}
+
 fn with_alpha(c: Hsla, a: f32) -> Hsla {
     Hsla { a, ..c }
 }
 
-fn greeting_for_hour(hour: u32) -> &'static str {
-    match hour {
-        5..=11 => "Good morning",
-        12..=17 => "Good afternoon",
-        _ => "Good evening",
-    }
-}
-
-fn greeting() -> &'static str {
-    greeting_for_hour(chrono::Local::now().hour())
-}
-
-/// How many 184px cards (4px apart) fit in a card row on a main panel of
-/// `main_w`. The row bleeds 12px past the page padding on each side so the
-/// first card's cover lines up with the heading.
+/// How many cards fit in a card row on a main panel of `main_w`.
 pub fn cards_that_fit(main_w: f32) -> usize {
     card_grid(main_w).0
 }
 
-/// Auto-fill card grid like Spotify's: as many columns as fit at a 176px
-/// minimum, then stretched evenly to fill the row. Returns (columns, card width).
+/// Spotify's auto-fill card grid: as many 180px columns (12px gutters) as fit
+/// the content width, stretched to fill it. Cards have no gap between them:
+/// each spans its column plus half a gutter either side, so the row bleeds
+/// 12px past the page padding and the first cover lines up with the heading.
+/// Returns (columns, card width), the width floored to 1/100 px so a row of
+/// `n` never wraps on rounding.
 pub fn card_grid(main_w: f32) -> (usize, f32) {
-    let row_w = main_w - 2. * PAGE_PAD + 24.;
-    let n = (((row_w + CARD_GAP) / (CARD_MIN_W + CARD_GAP)).floor() as i64).max(1) as usize;
-    let w = (row_w - CARD_GAP * (n as f32 - 1.)) / n as f32;
-    (n, w)
+    let content = main_w - 2. * PAGE_PAD;
+    let n = (((content + CARD_GUTTER) / (CARD_COL_MIN + CARD_GUTTER)).floor() as i64).max(1) as usize;
+    let w = (content + 2. * CARD_GUTTER) / n as f32;
+    (n, (w * 100.).floor() / 100.)
 }
 
 /// Fade-in for the sticky bar: 0 until `start` px of scroll, 1 after 80px more.
@@ -166,7 +163,7 @@ fn home_tiles(h: &HomeData, key: &str) -> Vec<Tile> {
     }
 }
 
-fn chip(id: impl Into<gpui::ElementId>, label: &str, active: bool) -> Stateful<Div> {
+pub(super) fn chip(id: impl Into<gpui::ElementId>, label: &str, active: bool) -> Stateful<Div> {
     div()
         .id(id)
         .px_3()
@@ -254,17 +251,22 @@ impl Root {
             .into_any_element()
     }
 
-    fn section_header(&self, title: &str, show_all: Option<Route>, id: impl Into<gpui::ElementId>, cx: &mut Context<Self>) -> Div {
+    pub(super) fn section_header(&self, title: &str, show_all: Option<Route>, id: impl Into<gpui::ElementId>, cx: &mut Context<Self>) -> Div {
         div()
+            .h(px(HEADING_H))
+            .flex_none()
             .flex()
             .items_end()
             .justify_between()
-            .child(div().text_2xl().font_weight(FontWeight::BOLD).child(title.to_string()))
+            .child(div().min_w_0().truncate().text_2xl().line_height(px(29.)).font_weight(FontWeight::BOLD).child(title.to_string()))
             .when(show_all.is_some(), |d| {
                 let route = show_all.clone().unwrap();
                 d.child(
                     div()
                         .id(id.into())
+                        .flex_none()
+                        .mr_2()
+                        .pb(px(2.))
                         .cursor_pointer()
                         .text_sm()
                         .font_weight(FontWeight::BOLD)
@@ -314,11 +316,13 @@ impl Root {
             shortcut_rows.push(row);
         }
 
+        // Spotify's home: the filter chips, the shortcut grid, then shelves
+        // 24px apart. (The desktop app dropped the "Good evening" greeting.)
         let mut content = div()
             .relative()
             .flex()
             .flex_col()
-            .gap_8()
+            .gap_6()
             .px_6()
             .pt_4()
             .pb_10()
@@ -343,14 +347,7 @@ impl Root {
                 chips
             })
             .when(self.home_filter != HomeFilter::Podcasts, |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_4()
-                        .child(div().text_3xl().font_weight(FontWeight::BOLD).child(greeting()))
-                        .child(div().flex().flex_col().gap_2().children(shortcut_rows)),
-                )
+                d.child(div().flex().flex_col().gap_2().children(shortcut_rows))
             });
 
         let filter = self.home_filter;
@@ -446,9 +443,10 @@ impl Root {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .max_h(px(44.))
+                    .max_h(px(40.))
                     .overflow_hidden()
-                    .line_height(px(20.))
+                    .text_sm()
+                    .line_height(px(18.))
                     .font_weight(FontWeight::BOLD)
                     .line_clamp(2)
                     .child(tile.title.clone()),
@@ -479,7 +477,7 @@ impl Root {
     }
 
     fn card_row_el(&mut self, sec_ix: usize, tiles: &[Tile], cx: &mut Context<Self>) -> Div {
-        let mut row = div().flex().gap_1().overflow_hidden().mx(px(-12.));
+        let mut row = div().flex().overflow_hidden().mx(px(-CARD_GUTTER));
         let (n, w) = card_grid(self.main_w);
         for (i, tile) in tiles.iter().take(n).enumerate() {
             row = row.child(self.render_card_w(sec_ix * 100 + i, tile.clone(), w, cx));
@@ -501,7 +499,8 @@ impl Root {
     }
 
     pub fn render_card(&mut self, ix: usize, tile: Tile, cx: &mut Context<Self>) -> AnyElement {
-        self.render_card_w(ix, tile, CARD_W, cx)
+        let w = card_grid(self.main_w).1;
+        self.render_card_w(ix, tile, w, cx)
     }
 
     pub fn render_card_w(&mut self, ix: usize, tile: Tile, width: f32, cx: &mut Context<Self>) -> AnyElement {
@@ -525,10 +524,11 @@ impl Root {
             .p_3()
             .rounded_md()
             .cursor_pointer()
-            .bg(super::fade(theme::card_hover(), ht))
+            // Spotify paints #1f1f1f behind a hovered card.
+            .bg(super::fade(theme::elevated(), ht))
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_2()
             .child(
                 div()
                     .relative()
@@ -552,15 +552,17 @@ impl Root {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .when(artist, |d| d.text_center())
-                    .child(div().w(px(width - 24.)).truncate().text_base().child(tile.title.clone()))
+                    .child(div().w(px(width - 24.)).truncate().text_base().line_height(px(22.)).child(tile.title.clone()))
                     .child(
                         div()
                             .text_sm()
+                            .line_height(px(19.))
                             .text_color(theme::subdued())
                             .line_clamp(2)
                             .when(artist, |d| d.truncate())
-                            .child(tile.subtitle.clone()),
+                            // Editorial descriptions carry line breaks; the clamp
+                            // only counts wrapped lines, so flatten them.
+                            .child(SharedString::from(tile.subtitle.replace('\n', " "))),
                     ),
             )
             .on_click(cx.listener(move |this, _, window, cx| this.navigate(route.clone(), window, cx)))
@@ -600,7 +602,7 @@ impl Root {
             Ok(x) => x,
             Err(el) => return el,
         };
-        let mut grid = div().flex().flex_wrap().gap_1().mx(px(-12.));
+        let mut grid = div().flex().flex_wrap().mx(px(-CARD_GUTTER));
         for (i, tile) in tiles.into_iter().take(GRID_CAP).enumerate() {
             grid = grid.child(self.render_card(i, tile, cx));
         }
@@ -1509,7 +1511,8 @@ impl Root {
         };
         let color = page.color.map(super::search::rgb_hex).unwrap_or_else(|| header_color(None));
         let title_size = px(((self.main_w - 48.) / (page.title.chars().count().max(1) as f32 * 0.62)).clamp(36., 96.));
-        let mut shelves = div().flex().flex_col().gap_8().px_6().pt_6().pb_10();
+        let (tile_cols, tile_w) = super::search::tile_grid(self.main_w);
+        let mut shelves = div().relative().flex().flex_col().gap_6().px_6().pt(px(48.)).pb_10();
         for (i, shelf) in page.shelves.iter().enumerate() {
             let tiles: Vec<Tile> = shelf.cards.iter().filter_map(Tile::from_card).collect();
             if tiles.is_empty() {
@@ -1517,7 +1520,7 @@ impl Root {
             }
             if tiles.iter().all(|t| t.kind == TileKind::Page) {
                 // Sub-categories: coloured tiles like Browse all.
-                let mut grid = div().flex().flex_wrap().gap_4();
+                let mut grid = div().grid().grid_cols(tile_cols as u16).gap(px(24.));
                 for (j, card) in shelf.cards.iter().enumerate() {
                     if let crate::pathfinder::Card::Page(t) = card {
                         let cat = super::search::Category {
@@ -1526,20 +1529,11 @@ impl Root {
                             image: t.image.clone(),
                             uri: Some(t.uri.clone()),
                         };
-                        grid = grid.child(self.render_category_tile(1000 + i * 100 + j, &cat, cx));
+                        grid = grid.child(self.render_category_tile(1000 + i * 100 + j, &cat, tile_w, cx));
                     }
                 }
-                for _ in 0..8 {
-                    grid = grid.child(div().h(px(0.)).flex_grow().flex_basis(px(180.)).min_w(px(180.)));
-                }
-                shelves = shelves.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_4()
-                        .child(div().text_2xl().font_weight(FontWeight::BOLD).child(shelf.title.clone()))
-                        .child(grid),
-                );
+                let header = self.section_header(&shelf.title, None, ("browse-sec", i), cx);
+                shelves = shelves.child(div().flex().flex_col().gap_2().child(header).child(grid));
             } else {
                 shelves = shelves.child(self.render_card_row(700 + i, &shelf.title, &tiles, None, cx));
             }
@@ -1548,9 +1542,12 @@ impl Root {
             .id(SharedString::from(format!("browse-page-{uri}")))
             .size_full()
             .overflow_y_scroll()
+            // Spotify: a 270px band of the category colour fading to 50% black,
+            // the title on its bottom edge; then the colour under 60% black
+            // fading into the page over 232px behind the first shelves.
             .child(
                 div()
-                    .h(px(240.))
+                    .h(px(270.))
                     .flex()
                     .items_end()
                     .px_6()
@@ -1558,24 +1555,27 @@ impl Root {
                     .bg(linear_gradient(
                         180.,
                         linear_color_stop(color, 0.),
-                        linear_color_stop(darken(color, 0.5), 1.),
+                        linear_color_stop(shade(color, 0.5), 1.),
                     ))
                     .child(
                         div()
                             .text_size(title_size)
-                            .line_height(title_size * 1.05)
-                            .font_weight(FontWeight::BLACK)
+                            .line_height(title_size * 1.2)
+                            .font_weight(FontWeight::EXTRA_BOLD)
                             .line_clamp(1)
                             .child(page.title.clone()),
                     ),
             )
             .child(
                 div()
-                    .bg(linear_gradient(
-                        180.,
-                        linear_color_stop(with_alpha(darken(color, 0.5), 0.5), 0.),
-                        linear_color_stop(theme::surface(), 1.),
-                    ))
+                    .relative()
+                    .child(
+                        div().absolute().top_0().left_0().right_0().h(px(232.)).bg(linear_gradient(
+                            180.,
+                            linear_color_stop(shade(color, 0.6), 0.),
+                            linear_color_stop(theme::surface(), 1.),
+                        )),
+                    )
                     .child(shelves),
             )
             .into_any_element()
@@ -2101,27 +2101,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn greeting_by_hour() {
-        assert_eq!(greeting_for_hour(0), "Good evening");
-        assert_eq!(greeting_for_hour(4), "Good evening");
-        assert_eq!(greeting_for_hour(5), "Good morning");
-        assert_eq!(greeting_for_hour(11), "Good morning");
-        assert_eq!(greeting_for_hour(12), "Good afternoon");
-        assert_eq!(greeting_for_hour(17), "Good afternoon");
-        assert_eq!(greeting_for_hour(18), "Good evening");
-        assert_eq!(greeting_for_hour(23), "Good evening");
-    }
-
-    #[test]
     fn cards_fit_width() {
-        // 176 + 4 per extra card; the row is 24px wider than content width.
         assert_eq!(cards_that_fit(100.), 1);
-        // 8 cards need 8*176 + 7*4 = 1436 -> main_w = 1436 + 48 - 24
-        assert_eq!(cards_that_fit(1460.), 8);
-        assert_eq!(cards_that_fit(1459.), 7);
-        let (n, w) = card_grid(748.);
-        assert_eq!(n, 4);
-        assert!(w >= 176.);
+        // Riff's main panel at 1400x900: five 210.4px cards, covers 186.4.
+        let (n, w) = card_grid(1076.);
+        assert_eq!(n, 5);
+        assert!((w - 210.4).abs() < 0.01);
+        // Narrowest columns: 180 + 12 gutter = 192 stride.
+        assert_eq!(cards_that_fit(48. + 5. * 192. - 12.), 5);
+        assert_eq!(cards_that_fit(48. + 5. * 192. - 13.), 4);
+        // A row of n never overflows its width.
+        for mw in [500., 748., 916., 1076., 1333.] {
+            let (n, w) = card_grid(mw);
+            assert!(n as f32 * w <= mw - 48. + 24.);
+        }
     }
 
     #[test]

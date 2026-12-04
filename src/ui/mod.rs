@@ -247,29 +247,28 @@ impl Root {
                             })),
                     )
                     .child(
+                        // Spotify's field: #1f1f1f pill, #2a2a2a on hover or focus,
+                        // a 1px white-10% ring on hover and a 2px white ring when
+                        // focused (drawn as an overlay so the text doesn't move).
                         div()
                             .id("search-box")
+                            .group("search-box")
+                            .relative()
                             .w(px(474.))
                             .h(px(48.))
                             .rounded_full()
-                            .bg(theme::elevated())
+                            .when_else(searching, |d| d.bg(theme::highlight()), |d| d.bg(theme::elevated()))
+                            .hover(|s| s.bg(theme::highlight()))
                             .flex()
                             .items_center()
-                            .gap_3()
-                            .px_3()
-                            .border_1()
-                            .when_else(
-                                searching,
-                                |d| d.border_color(theme::text()),
-                                |d| d.border_color(gpui::transparent_black()),
-                            )
-                            .hover(|s| s.bg(theme::highlight()))
+                            .pl_3()
                             .cursor_text()
                             .child(icon("search", px(24.), if searching { theme::text() } else { theme::subdued() }))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
+                                    .ml_3()
                                     .overflow_hidden()
                                     .text_base()
                                     .text_color(theme::text())
@@ -279,8 +278,10 @@ impl Root {
                                 d.child(
                                     div()
                                         .id("clear-search")
+                                        .flex_none()
+                                        .px_3()
                                         .cursor_pointer()
-                                        .child(icon("close", px(20.), theme::subdued()))
+                                        .child(icon("close", px(24.), theme::subdued()))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             cx.stop_propagation();
                                             this.run_search("", window, cx);
@@ -288,6 +289,39 @@ impl Root {
                                         })),
                                 )
                             })
+                            .child(
+                                div()
+                                    .id("browse-button")
+                                    .flex_none()
+                                    .h(px(24.))
+                                    .pl_3()
+                                    .pr_4()
+                                    .border_l_1()
+                                    .border_color(gpui::rgb(0x7c7c7c))
+                                    .cursor_pointer()
+                                    .child(icon("browse", px(24.), theme::subdued()))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.run_search("", window, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .size_full()
+                                    .rounded_full()
+                                    .when_else(
+                                        searching,
+                                        |d| d.border_2().border_color(theme::text()),
+                                        |d| {
+                                            d.border_1()
+                                                .border_color(gpui::transparent_black())
+                                                .group_hover("search-box", |s| s.border_color(gpui::rgba(0xffffff1a)))
+                                        },
+                                    ),
+                            )
                             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, _| {
                                 window.focus(&this.search_focus);
                             }))

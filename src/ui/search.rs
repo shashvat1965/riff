@@ -5,9 +5,9 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, Window, div, hsla, px,
 };
 
-use super::pages::{RowCols, RowSource, centered_message, table_header};
+use super::pages::{RowCols, RowSource, centered_message, chip, table_header};
 use super::text_input::{TextInput, TextInputEvent};
-use super::{When, cover_img};
+use super::When;
 use crate::api::{BrowseCategory, pick_image};
 use crate::app::{Load, Root, Route, Tile};
 use crate::rt;
@@ -26,12 +26,13 @@ pub enum SearchFilter {
 
 impl SearchFilter {
     const ALL: [(SearchFilter, &'static str); 7] = [
+        // Spotify's order and wording.
         (SearchFilter::All, "All"),
-        (SearchFilter::Songs, "Songs"),
         (SearchFilter::Artists, "Artists"),
-        (SearchFilter::Albums, "Albums"),
+        (SearchFilter::Songs, "Songs"),
         (SearchFilter::Playlists, "Playlists"),
-        (SearchFilter::Podcasts, "Podcasts"),
+        (SearchFilter::Albums, "Albums"),
+        (SearchFilter::Podcasts, "Podcasts & Shows"),
         (SearchFilter::Episodes, "Episodes"),
     ];
 }
@@ -84,6 +85,30 @@ impl SearchUi {
             categories: None,
         }
     }
+}
+
+/// Browse tiles: columns at least 254 wide (each with 12px padding either
+/// side) across the content width plus 24, as on Spotify. Returns
+/// (columns, tile width); tiles sit 24 apart.
+pub fn tile_grid(main_w: f32) -> (usize, f32) {
+    let row = main_w - 48. + 24.;
+    let n = ((row / 254.).floor() as i64).max(1) as usize;
+    (n, ((row / n as f32 - 24.) * 100.).floor() / 100.)
+}
+
+/// Height of a Browse tile `w` wide (Spotify's 0.5618 aspect).
+pub fn tile_height(w: f32) -> f32 {
+    (w * 0.5618).round()
+}
+
+/// The All tab's top row: Spotify's results grid has as many 180px columns
+/// (12px gaps) as fit; the top result spans two of them, the songs the rest.
+/// Returns the top result card's width.
+pub fn top_result_width(main_w: f32) -> f32 {
+    let content = main_w - 48.;
+    let n = (((content + 12.) / 192.).floor() as i64).max(4) as f32;
+    let col = (content - 12. * (n - 1.)) / n;
+    2. * col + 12.
 }
 
 /// Used when `/browse/categories` is unavailable.
@@ -207,28 +232,14 @@ impl Root {
 
     fn render_search_chips(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let current = self.search_ui.filter;
-        let mut row = div().flex().flex_none().gap_2().px_6().pt_4().pb_1();
+        let mut row = div().flex().flex_none().gap_2().px_6().pt_4().pb_2();
         for (ix, (filter, label)) in SearchFilter::ALL.into_iter().enumerate() {
-            let active = current == filter;
-            row = row.child(
-                div()
-                    .id(("search-chip", ix))
-                    .px_3()
-                    .py(px(6.))
-                    .rounded_full()
-                    .cursor_pointer()
-                    .text_sm()
-                    .when_else(
-                        active,
-                        |d| d.bg(theme::text()).text_color(gpui::black()),
-                        |d| d.bg(theme::tile()).hover(|s| s.bg(theme::tile_hover())),
-                    )
-                    .child(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.search_ui.filter = filter;
-                        cx.notify();
-                    })),
-            );
+            row = row.child(chip(("search-chip", ix), label, current == filter).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.search_ui.filter = filter;
+                    cx.notify();
+                },
+            )));
         }
         row.into_any_element()
     }
@@ -239,14 +250,13 @@ impl Root {
             Some(Load::Ready(c)) => c.clone(),
             _ => return centered_message("", None),
         };
-        let mut grid = div().flex().flex_wrap().gap_4();
+        let (cols, w) = tile_grid(self.main_w);
+        let mut grid = div().grid().grid_cols(cols as u16).gap(px(24.));
         for (ix, cat) in cats.iter().enumerate() {
-            grid = grid.child(self.render_category_tile(ix, cat, cx));
+            grid = grid.child(self.render_category_tile(ix, cat, w, cx));
         }
-        // Spacers keep the last row's tiles the same width as the rest.
-        for _ in 0..8 {
-            grid = grid.child(div().h(px(0.)).flex_grow().flex_basis(px(180.)).min_w(px(180.)));
-        }
+        // Spotify: the heading's 48px row starts 48 below the panel top, the
+        // tiles 8 below it.
         div()
             .id("browse-scroll")
             .size_full()
@@ -255,52 +265,64 @@ impl Root {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_4()
-                    .p_6()
+                    .gap_2()
+                    .px_6()
+                    .pt(px(48.))
                     .pb_10()
-                    .child(div().text_2xl().font_weight(FontWeight::BOLD).child("Browse all"))
+                    .child(
+                        div()
+                            .h(px(48.))
+                            .flex()
+                            .items_end()
+                            .text_2xl()
+                            .line_height(px(29.))
+                            .font_weight(FontWeight::BOLD)
+                            .child("Browse all"),
+                    )
                     .child(grid),
             )
             .into_any_element()
     }
 
-    pub(super) fn render_category_tile(&mut self, ix: usize, cat: &Category, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_category_tile(&mut self, ix: usize, cat: &Category, w: f32, cx: &mut Context<Self>) -> AnyElement {
         let name = cat.name.clone();
         let q = cat.name.to_string();
         let page = cat.uri.clone();
-        // Spotify's tile art: a cover tilted 25° and tucked into the corner.
+        let h = tile_height(w);
+        let art = tile_art(w, h);
+        // Spotify's tile art: a cover 45% of the tile wide, tilted 25°, its
+        // centre at (85%, 65%) so it hangs off the bottom-right corner. The
+        // tilted image comes pre-rotated on a canvas `art.size` square.
         let tilted = cat.image.as_deref().map(|u| crate::images::tilt_url(u, 25.));
-        let art = self.image(tilted.as_deref(), 128., cx).map(|image| {
+        let art_el = self.image(tilted.as_deref(), art.size, cx).map(|image| {
             div()
                 .absolute()
-                .right(px(-22.))
-                .bottom(px(-14.))
-                .child(gpui::img(image).size(px(128.)))
+                .left(px(art.left))
+                .top(px(art.top))
+                .child(gpui::img(image).size(px(art.size)))
         });
         div()
             .id(("category", ix))
             .relative()
-            .h(px(186.))
-            .min_w(px(180.))
-            .flex_basis(px(180.))
-            .flex_grow()
+            .w(px(w))
+            .h(px(h))
             .rounded_lg()
             .overflow_hidden()
             .cursor_pointer()
             .bg(cat.color)
-            .hover(|s| s.opacity(0.92))
+            .children(art_el)
             .child(
                 div()
                     .absolute()
                     .top(px(16.))
                     .left(px(16.))
-                    .right(px(16.))
+                    .right(px((w * 0.3).round()))
                     .text_2xl()
+                    .line_height(px(29.))
                     .font_weight(FontWeight::BOLD)
                     .text_color(theme::text())
                     .child(name),
             )
-            .children(art)
             .on_click(cx.listener(move |this, _, window, cx| match &page {
                 Some(uri) => this.navigate(Route::Browse(uri.clone()), window, cx),
                 None => this.run_search(&q, window, cx),
@@ -370,7 +392,7 @@ impl Root {
     }
 
     fn render_card_grid(&mut self, sec: usize, tiles: Vec<Tile>, cx: &mut Context<Self>) -> AnyElement {
-        let mut grid = div().flex().flex_wrap().gap_1().px_3().pt_2().pb_10();
+        let mut grid = div().flex().flex_wrap().px_3().pt_2().pb_10();
         for (i, tile) in tiles.into_iter().enumerate() {
             grid = grid.child(self.render_card(sec * 100 + i, tile, cx));
         }
@@ -395,60 +417,89 @@ impl Root {
             .iter()
             .find(|p| !q.is_empty() && p.owner.id == "spotify" && p.name.to_lowercase().starts_with(&q))
             .cloned();
-        let top_card = if let Some(a) = top_artist {
+        // Each candidate: (cover, title, subtitle, what a click does).
+        enum TopClick {
+            Open(Route),
+            PlayFirstSong,
+        }
+        let top = if let Some(a) = top_artist {
             let tile = Tile::artist(&a);
-            let cover = self.tile_cover(&tile, px(92.), px(6.), cx);
-            let route = tile.route.clone();
-            top_result_card(cover, tile.title.clone(), "Artist".into())
-                .on_click(cx.listener(move |this, _, window, cx| this.navigate(route.clone(), window, cx)))
-                .into_any_element()
+            Some((tile.clone(), tile.title.clone(), SharedString::from("Artist"), TopClick::Open(tile.route)))
         } else if let Some(sh) = top_show {
             let tile = Tile::show(&sh);
-            let cover = self.tile_cover(&tile, px(92.), px(6.), cx);
-            let route = tile.route.clone();
             let sub = if sh.publisher.is_empty() { "Podcast".to_string() } else { format!("Podcast • {}", sh.publisher) };
-            top_result_card(cover, tile.title.clone(), sub.into())
-                .on_click(cx.listener(move |this, _, window, cx| this.navigate(route.clone(), window, cx)))
-                .into_any_element()
+            Some((tile.clone(), tile.title.clone(), sub.into(), TopClick::Open(tile.route)))
         } else if let Some(p) = top_mix {
             let tile = Tile::playlist(&p);
-            let cover = self.tile_cover(&tile, px(92.), px(6.), cx);
-            let route = tile.route.clone();
-            top_result_card(cover, tile.title.clone(), "Playlist • Spotify".into())
-                .on_click(cx.listener(move |this, _, window, cx| this.navigate(route.clone(), window, cx)))
-                .into_any_element()
-        } else if let Some(t) = results.tracks.first().cloned() {
-            let cover = self.cover(t.image(300).as_deref(), px(92.), px(6.), false, cx);
-            top_result_card(cover, t.name.clone().into(), format!("Song • {}", t.artist_names()).into())
-                .on_click(cx.listener(move |this, _, _, cx| this.play_from(&RowSource::Search, 0, cx)))
-                .into_any_element()
+            Some((tile.clone(), tile.title.clone(), "Playlist • Spotify".into(), TopClick::Open(tile.route)))
         } else {
-            div().into_any_element()
+            results.tracks.first().map(|t| {
+                let tile = Tile {
+                    title: t.name.clone().into(),
+                    subtitle: t.artist_names().into(),
+                    image: t.image(300),
+                    route: Route::Search,
+                    kind: crate::app::TileKind::Album,
+                };
+                (tile, t.name.clone().into(), format!("Song • {}", t.artist_names()).into(), TopClick::PlayFirstSong)
+            })
+        };
+        let top_card = match top {
+            Some((tile, title, sub, click)) => {
+                let cover = self.tile_cover(&tile, px(92.), px(6.), cx);
+                let round = tile.kind == crate::app::TileKind::Artist;
+                let play_route = match &click {
+                    TopClick::Open(r) => Some(r.clone()),
+                    TopClick::PlayFirstSong => None,
+                };
+                let playing = play_route.as_ref().is_some_and(|r| self.playback.is_current_context(r) && self.playback.playing);
+                let play_btn = super::big_play("top-result-play", px(48.), playing).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        match &play_route {
+                            Some(r) => this.play_route(r, cx),
+                            None => this.play_from(&RowSource::Search, 0, cx),
+                        }
+                    },
+                ));
+                top_result_card(top_result_width(self.main_w), cover, round, title, sub, play_btn, playing)
+                    .on_click(cx.listener(move |this, _, window, cx| match &click {
+                        TopClick::Open(r) => this.navigate(r.clone(), window, cx),
+                        TopClick::PlayFirstSong => this.play_from(&RowSource::Search, 0, cx),
+                    }))
+                    .into_any_element()
+            }
+            None => div().into_any_element(),
         };
 
-        let cols = RowCols { cover: true, album: false, added: false };
-        let mut songs = div().flex().flex_col().mx(px(-24.));
+        let mut songs = div().flex().flex_col();
         for (i, t) in results.tracks.iter().take(4).enumerate() {
-            songs = songs.child(self.render_track_row(RowSource::Search, i, t, cols, cx));
+            songs = songs.child(self.render_search_song(i, t, cx));
         }
 
+        let heading = |title: &'static str| {
+            div().h(px(48.)).flex().items_end().text_2xl().line_height(px(29.)).font_weight(FontWeight::BOLD).child(title)
+        };
+        // Spotify's All tab: sections 32 apart, the first 32 below the chips.
         let mut page = div()
             .flex()
             .flex_col()
             .gap_8()
-            .p_6()
+            .px_6()
+            .pt_8()
+            .pb_10()
             .child(
                 div()
                     .flex()
-                    .gap_6()
+                    .gap_3()
                     .child(
                         div()
-                            .w(px((self.main_w * 0.4 - 36.).clamp(240., 420.)))
+                            .w(px(top_result_width(self.main_w)))
                             .flex_none()
                             .flex()
                             .flex_col()
                             .gap_2()
-                            .child(div().text_2xl().font_weight(FontWeight::BOLD).child("Top result"))
+                            .child(heading("Top result"))
                             .child(top_card),
                     )
                     .child(
@@ -458,7 +509,7 @@ impl Root {
                             .flex()
                             .flex_col()
                             .gap_2()
-                            .child(div().text_2xl().font_weight(FontWeight::BOLD).child("Songs"))
+                            .child(heading("Songs"))
                             .child(songs),
                     ),
             );
@@ -476,28 +527,241 @@ impl Root {
         }
         page.into_any_element()
     }
+
+    /// A song beside the top result, laid out like Spotify's: 40px cover
+    /// (a play button over it on hover), title and artists, then the like
+    /// button, duration and "more" at the right. No number column.
+    fn render_search_song(&mut self, ix: usize, track: &crate::api::Track, cx: &mut Context<Self>) -> AnyElement {
+        let current = self.playback.current().is_some_and(|t| t.uri == track.uri);
+        let playing = current && self.playback.playing;
+        let liked = self.is_liked(track);
+        let cover = self.cover(track.image(64).as_deref(), px(40.), px(4.), false, cx);
+        let hkey: SharedString = format!("search-song-{ix}").into();
+        let ht = self.hover_t(&hkey);
+        let track_id = track.id.clone();
+        let menu_track = track.clone();
+        let menu_btn_track = track.clone();
+        let mut artists = div().flex().min_w_0().truncate().text_sm().line_height(px(19.)).text_color(theme::subdued());
+        for (i, a) in track.artists.iter().enumerate() {
+            if i > 0 {
+                artists = artists.child(", ");
+            }
+            let route = a.id.clone().map(Route::Artist);
+            artists = artists.child(
+                div()
+                    .id((SharedString::from(format!("search-song-artist-{ix}")), i))
+                    .hover(|s| s.text_color(theme::text()).underline())
+                    .child(a.name.clone())
+                    .when_some(route, |d, route| {
+                        d.on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.navigate(route.clone(), window, cx)
+                        }))
+                    }),
+            );
+        }
+        div()
+            .id(("search-song", ix))
+            .on_hover(self.on_hover_fade(hkey, cx))
+            .group("search-song")
+            .h(px(56.))
+            .pl(px(9.))
+            .pr_4()
+            .flex()
+            .items_center()
+            .gap_3()
+            .rounded(px(4.))
+            .bg(super::fade(theme::row_hover(), ht))
+            .child(
+                div()
+                    .id(("search-song-cover", ix))
+                    .relative()
+                    .flex_none()
+                    .size(px(40.))
+                    .child(cover)
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size(px(40.))
+                            .rounded(px(4.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(gpui::rgba(0x00000080))
+                            .opacity(if playing { 1. } else { 0. })
+                            .group_hover("search-song", |s| s.opacity(1.))
+                            .child(super::icon(if playing { "pause" } else { "play" }, px(16.), theme::text())),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if playing { this.toggle_play(cx) } else { this.play_from(&RowSource::Search, ix, cx) }
+                    })),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_base()
+                            .line_height(px(22.))
+                            .text_color(if current { theme::green() } else { theme::text() })
+                            .child(track.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .min_w_0()
+                            .when(track.explicit, |d| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .px(px(4.))
+                                        .rounded(px(2.))
+                                        .bg(theme::subdued())
+                                        .text_color(gpui::black())
+                                        .text_size(px(9.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .child("E"),
+                                )
+                            })
+                            .child(artists),
+                    ),
+            )
+            .child(
+                div()
+                    .id(("search-song-like", ix))
+                    .flex_none()
+                    .opacity(if liked { 1. } else { 0. })
+                    .group_hover("search-song", |s| s.opacity(1.))
+                    .cursor_pointer()
+                    .child(super::icon(
+                        if liked { "check_circle" } else { "heart" },
+                        px(16.),
+                        if liked { theme::green() } else { theme::subdued() },
+                    ))
+                    .when_some(track_id, |d, id| {
+                        d.on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_like(id.clone(), cx)
+                        }))
+                    }),
+            )
+            .child(
+                div()
+                    .w(px(46.))
+                    .flex_none()
+                    .text_right()
+                    .text_sm()
+                    .text_color(theme::subdued())
+                    .child(crate::app::fmt_ms(track.duration_ms)),
+            )
+            .child(
+                div()
+                    .id(("search-song-more", ix))
+                    .flex_none()
+                    .opacity(0.)
+                    .group_hover("search-song", |s| s.opacity(1.))
+                    .cursor_pointer()
+                    .child(super::icon("dots", px(16.), theme::text()))
+                    .on_mouse_down(gpui::MouseButton::Left, Root::menu_handler(menu_btn_track, cx)),
+            )
+            .on_mouse_down(gpui::MouseButton::Right, Root::menu_handler(menu_track, cx))
+            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+                if ev.click_count() >= 2 {
+                    this.play_from(&RowSource::Search, ix, cx);
+                }
+            }))
+            .into_any_element()
+    }
 }
 
-fn top_result_card(cover: AnyElement, title: SharedString, subtitle: SharedString) -> gpui::Stateful<gpui::Div> {
+/// Where a Browse tile's tilted art goes: the rotated square's bounding box.
+#[derive(Debug, PartialEq)]
+struct TileArt {
+    left: f32,
+    top: f32,
+    size: f32,
+}
+
+fn tile_art(w: f32, h: f32) -> TileArt {
+    let side = w * 0.45;
+    let (sin, cos) = 25f32.to_radians().sin_cos();
+    let size = (side * (sin + cos)).round();
+    TileArt { left: (w * 0.851 - size / 2.).round(), top: (h * 0.6466 - size / 2.).round(), size }
+}
+
+/// Spotify's top result: #181818 card, 20px in, 92px cover with a soft drop
+/// shadow, 32px bold title; #282828 and a green play button on hover.
+fn top_result_card(
+    width: f32,
+    cover: AnyElement,
+    round: bool,
+    title: SharedString,
+    subtitle: SharedString,
+    play: gpui::Stateful<gpui::Div>,
+    playing: bool,
+) -> gpui::Stateful<gpui::Div> {
+    let shadow = gpui::BoxShadow {
+        color: hsla(0., 0., 0., 0.5),
+        offset: gpui::point(px(0.), px(8.)),
+        blur_radius: px(24.),
+        spread_radius: px(0.),
+    };
     div()
         .id("top-result")
-        .h(px(232.))
+        .group("top-result")
+        .relative()
+        .h(px(226.))
         .p_5()
         .rounded_lg()
-        .bg(theme::elevated())
-        .hover(|s| s.bg(theme::highlight()))
+        .bg(rgb_hex(0x181818))
+        .hover(|s| s.bg(rgb_hex(0x282828)))
         .cursor_pointer()
         .flex()
         .flex_col()
         .gap_5()
-        .child(cover)
         .child(
             div()
+                .size(px(92.))
+                .flex_none()
+                .when_else(round, |d| d.rounded_full(), |d| d.rounded(px(6.)))
+                .shadow(vec![shadow])
+                .child(cover),
+        )
+        .child(
+            // gpui only truncates text with a definite width.
+            div()
+                .w(px(width - 40.))
                 .flex()
                 .flex_col()
-                .gap_1()
-                .child(div().text_3xl().font_weight(FontWeight::BOLD).truncate().child(title))
-                .child(div().text_sm().text_color(theme::subdued()).child(subtitle)),
+                .child(
+                    div()
+                        .text_size(px(32.))
+                        .line_height(px(38.))
+                        .pb_1()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme::text())
+                        .truncate()
+                        .child(title),
+                )
+                .child(div().text_sm().line_height(px(19.)).text_color(theme::subdued()).truncate().child(subtitle)),
+        )
+        .child(
+            div()
+                .absolute()
+                .right(px(20.))
+                .bottom(px(20.))
+                .opacity(if playing { 1. } else { 0. })
+                .group_hover("top-result", |s| s.opacity(1.))
+                .child(play),
         )
 }
 
@@ -514,6 +778,26 @@ mod tests {
             let c = category_color(n);
             assert!((0.0..=1.0).contains(&c.h) && c.s <= 0.9 && (0.3..0.5).contains(&c.l));
         }
+    }
+
+    #[test]
+    fn browse_tiles_match_spotify() {
+        // 1076px panel: four 239px tiles (measured on the web player).
+        assert_eq!(tile_grid(1076.), (4, 239.));
+        let (n, w) = tile_grid(916.);
+        assert_eq!(n, 3);
+        assert!((w - 273.33).abs() < 0.02);
+        assert_eq!(tile_height(275.), 154.);
+        // Art: 124px square tilted 25deg -> 165px box, centred near (234, 100).
+        let art = tile_art(275., 154.5);
+        assert_eq!(art.size, 164.);
+        assert!((art.left + art.size / 2. - 234.).abs() <= 1.);
+        assert!((art.top + art.size / 2. - 99.9).abs() <= 1.);
+    }
+
+    #[test]
+    fn top_result_spans_two_columns() {
+        assert_eq!(top_result_width(1076.), 404.);
     }
 
     #[test]
