@@ -468,13 +468,18 @@ impl Element for Img {
                         .style
                         .object_fit
                         .get_bounds(bounds, data.size(layout_state.frame_index));
+                    // Cover overflows the element: draw only the visible part,
+                    // at the element's size, so the rounded corners land on it.
+                    let cover = matches!(self.style.object_fit, ObjectFit::Cover);
+                    let shown = if cover { bounds } else { new_bounds };
                     let corner_radii = style
                         .corner_radii
                         .to_pixels(window.rem_size())
-                        .clamp_radii_for_quad_size(new_bounds.size);
+                        .clamp_radii_for_quad_size(shown.size);
                     window
-                        .paint_image(
+                        .paint_image_cropped(
                             new_bounds,
+                            shown,
                             corner_radii,
                             data,
                             layout_state.frame_index,

@@ -3152,7 +3152,24 @@ impl Window {
         frame_index: usize,
         grayscale: bool,
     ) -> Result<()> {
+        self.paint_image_cropped(bounds, bounds, corner_radii, data, frame_index, grayscale)
+    }
+
+    /// Paint the part of an image laid out at `image_bounds` that falls inside
+    /// `bounds`, as one sprite of `bounds`' size. `ObjectFit::Cover` uses this:
+    /// painting the whole oversized image and clipping it to the element would
+    /// put the rounded corners outside the clip, so they'd show up square.
+    pub fn paint_image_cropped(
+        &mut self,
+        image_bounds: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        data: Arc<RenderImage>,
+        frame_index: usize,
+        grayscale: bool,
+    ) -> Result<()> {
         self.invalidator.debug_assert_paint();
+        let crop = crop_fraction(image_bounds, bounds);
 
         let scale_factor = self.scale_factor();
         let bounds = bounds.scale(scale_factor);
@@ -3170,7 +3187,19 @@ impl Window {
                     .upload_bytes(frame_index)
                     .map(|bytes| (data.size(frame_index), Cow::Owned(bytes))))
             })?;
-        let Some(tile) = tile else { return Ok(()) };
+        let Some(mut tile) = tile else { return Ok(()) };
+        if let Some((x0, y0, x1, y1)) = crop {
+            let o = tile.bounds.origin;
+            let (w, h) = (tile.bounds.size.width.0 as f32, tile.bounds.size.height.0 as f32);
+            let (l, t) = ((x0 * w).round() as i32, (y0 * h).round() as i32);
+            let (r, b) = ((x1 * w).round() as i32, (y1 * h).round() as i32);
+            if r > l && b > t {
+                tile.bounds = Bounds {
+                    origin: point(DevicePixels(o.x.0 + l), DevicePixels(o.y.0 + t)),
+                    size: size(DevicePixels(r - l), DevicePixels(b - t)),
+                };
+            }
+        }
         let content_mask = self.content_mask().scale(scale_factor);
         let corner_radii = corner_radii.scale(scale_factor);
         let opacity = self.element_opacity();
@@ -5146,4 +5175,22 @@ pub fn outline(
         border_color: border_color.into(),
         border_style,
     }
+}
+
+/// The part of `image` that `visible` covers, as fractions of `image`
+/// (left, top, right, bottom), or None when all of it shows.
+fn crop_fraction(image: Bounds<Pixels>, visible: Bounds<Pixels>) -> Option<(f32, f32, f32, f32)> {
+    let (iw, ih) = (f32::from(image.size.width), f32::from(image.size.height));
+    if iw <= 0. || ih <= 0. || image == visible {
+        return None;
+    }
+    let fx = |v: Pixels| ((f32::from(v) - f32::from(image.origin.x)) / iw).clamp(0., 1.);
+    let fy = |v: Pixels| ((f32::from(v) - f32::from(image.origin.y)) / ih).clamp(0., 1.);
+    let c = (
+        fx(visible.origin.x),
+        fy(visible.origin.y),
+        fx(visible.origin.x + visible.size.width),
+        fy(visible.origin.y + visible.size.height),
+    );
+    (c != (0., 0., 1., 1.)).then_some(c)
 }
