@@ -369,7 +369,7 @@ impl Root {
     }
 }
 
-fn explicit_badge() -> Div {
+pub(super) fn explicit_badge() -> Div {
     div()
         .flex_none()
         .px(px(5.))

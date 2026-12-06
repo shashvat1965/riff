@@ -144,6 +144,7 @@ impl Root {
         // The field's own text: after the clear button or Escape it is empty
         // while the last query's results stay on screen.
         let query = self.search_ui.input.read(cx).text();
+        let recent = if searching && query.is_empty() { self.render_recent_searches(cx) } else { None };
         // RIFF_DEMO (README screenshots): no profile photo, just the initial.
         let avatar = if std::env::var_os("RIFF_DEMO").is_some() {
             None
@@ -286,9 +287,10 @@ impl Root {
                                         .top(px(12.))
                                         .flex()
                                         .gap_1()
-                                        .children(["⌘", "Shift", "L"].map(keycap)),
+                                        .children(["⌘", "L"].map(keycap)),
                                 )
                             })
+                            .when(searching && query.is_empty(), |d| d.children(recent))
                             .when(!query.is_empty(), |d| {
                                 d.child(
                                     div()
@@ -381,6 +383,17 @@ impl Root {
             if ks.key == "escape" {
                 self.close_settings(window, cx);
             }
+            return;
+        }
+        if self.confirm_delete.is_some() {
+            if ks.key == "escape" {
+                self.confirm_delete = None;
+                cx.notify();
+            }
+            return;
+        }
+        // An open menu takes its own shortcut hints (Q, S, ⌫) before anything else.
+        if self.popup.is_some() && !ks.modifiers.platform && ks.key != "escape" && self.popup_shortcut(&ks.key, window, cx) {
             return;
         }
         if self.about.is_some() && ks.key == "escape" {
@@ -547,6 +560,7 @@ impl Render for Root {
         let popup = self.render_popup(window, cx);
         let settings = self.render_settings(window, cx);
         let about = self.render_about_dialog(window, cx);
+        let confirm = self.render_confirm_delete(cx);
         let bar = self.render_player_bar(cx).into_any_element();
 
         let root = div()
@@ -593,6 +607,7 @@ impl Render for Root {
             .children(popup)
             .children(settings)
             .children(about)
+            .children(confirm)
             .into_any_element();
         if std::mem::take(&mut self.animating) {
             window.request_animation_frame();

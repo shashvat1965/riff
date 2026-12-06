@@ -9,6 +9,7 @@ mod menus;
 mod heal;
 mod history;
 mod pathfinder;
+mod recent;
 mod persist;
 mod rt;
 mod settings;
@@ -45,6 +46,7 @@ icons!(
     "friends", "next", "now_playing", "pause", "play", "plus", "plus_circle", "prev", "queue", "repeat", "repeat_one",
     "search", "shuffle", "user", "verified", "volume", "volume_low", "volume_mute", "podcast", "bookmark", "lyrics", "miniplayer", "fullscreen", "fullscreen_exit", "link",
     "add_circle", "pin", "browse",
+    "m_queue_add", "m_jam", "m_profile_add", "m_pencil", "m_download", "m_downloaded", "m_lock", "m_collab", "m_exclude", "m_folder", "m_share", "m_radio", "m_artist", "m_album", "m_credits", "m_external", "m_report", "m_remove", "m_trash", "m_follow", "m_unfollow", "m_block", "m_pin", "m_private", "m_settings", "m_logout", "m_support", "m_embed", "m_link", "m_playlist", "m_search", "m_blend", "m_episodes", "m_submenu", "m_backspace",
 );
 
 impl AssetSource for Assets {

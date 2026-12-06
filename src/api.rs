@@ -192,6 +192,10 @@ pub struct Playlist {
     /// Changes whenever the track list does: validates the on-disk page cache.
     #[serde(default)]
     pub snapshot_id: Option<String>,
+    #[serde(default)]
+    pub public: Option<bool>,
+    #[serde(default)]
+    pub collaborative: bool,
 }
 
 impl Playlist {
@@ -1103,6 +1107,28 @@ impl Api {
         Ok(())
     }
 
+    /// Append items to a playlist (100 per request).
+    pub async fn add_to_playlist(&self, id: &str, uris: &[String]) -> Result<()> {
+        for chunk in uris.chunks(100) {
+            let body = serde_json::json!({ "uris": chunk });
+            self.send_body(reqwest::Method::POST, &format!("playlists/{id}/items"), Some(&body)).await?;
+        }
+        Ok(())
+    }
+
+    /// Remove every occurrence of an item from a playlist.
+    pub async fn remove_from_playlist(&self, id: &str, uri: &str) -> Result<()> {
+        let body = serde_json::json!({ "items": [{ "uri": uri }] });
+        self.send_body(reqwest::Method::DELETE, &format!("playlists/{id}/items"), Some(&body)).await?;
+        Ok(())
+    }
+
+    pub async fn set_playlist_public(&self, id: &str, public: bool) -> Result<()> {
+        let body = serde_json::json!({ "public": public });
+        self.send_body(reqwest::Method::PUT, &format!("playlists/{id}"), Some(&body)).await?;
+        Ok(())
+    }
+
     pub async fn set_saved_episode(&self, id: &str, saved: bool) -> Result<()> {
         let method = if saved { reqwest::Method::PUT } else { reqwest::Method::DELETE };
         self.send(method, &format!("me/episodes?ids={id}")).await?;
@@ -1360,6 +1386,8 @@ mod made_for_you_tests {
             items: None,
             followers: None,
             snapshot_id: None,
+            public: None,
+            collaborative: false,
         }
     }
     fn names(v: &[Playlist]) -> Vec<&str> {

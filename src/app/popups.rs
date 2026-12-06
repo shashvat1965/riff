@@ -35,6 +35,7 @@ impl Root {
             }
         }
         self.menu = None;
+        self.popup_sub = None;
         if kind == PopupKind::Devices {
             self.refresh_devices(cx);
         }
@@ -59,10 +60,122 @@ impl Root {
             Action::GoToArtist(id) => self.navigate(Route::Artist(id), window, cx),
             Action::CopyLink(url) => cx.write_to_clipboard(ClipboardItem::new_string(url)),
             Action::OpenUrl(url) => open_url(&url),
-            Action::NewPlaylist => self.create_playlist(window, cx),
+            Action::NewPlaylist => self.create_playlist_with(Vec::new(), window, cx),
+            Action::NewPlaylistWith(uris) => self.create_playlist_with(uris, window, cx),
+            Action::QueueTrack(t) => self.add_to_queue(*t, cx),
+            Action::GoTo(route) => self.navigate(route, window, cx),
+            Action::AddToPlaylist { playlist, uris } => self.add_to_playlist(playlist, uris, cx),
+            Action::AddPageToPlaylist { playlist, page } => {
+                let uris = self.route_tracks(&page).into_iter().map(|t| t.uri).collect();
+                self.add_to_playlist(playlist, uris, cx)
+            }
+            Action::RemoveFromPlaylist { playlist, uri } => self.remove_from_playlist(playlist, uri, cx),
+            Action::ToggleLike(id) => self.toggle_like(id, cx),
+            Action::ToggleEpisodeSaved(id) => {
+                let t = crate::api::Track { id: Some(id), ..self.placeholder_track() };
+                self.toggle_save_episode(&t, cx)
+            }
+            Action::ToggleInLibrary(tile) => self.toggle_in_library(*tile, cx),
+            Action::ToggleFollowArtist(id) => self.toggle_follow(id, cx),
+            Action::ToggleFollowShow(id) => {
+                let show = match &self.library {
+                    Load::Ready(tiles) => tiles.iter().find(|t| t.route == Route::Show(id.clone())).and_then(|t| {
+                        serde_json::from_value::<crate::api::Show>(serde_json::json!({"id": id, "name": t.title.to_string()})).ok()
+                    }),
+                    _ => None,
+                };
+                let show = show.or_else(|| match self.collections.get(&format!("show:{id}")) {
+                    Some(Load::Ready(c)) => c.show.clone(),
+                    _ => None,
+                });
+                if let Some(show) = show {
+                    self.toggle_follow_show(show, cx)
+                }
+            }
+            Action::SetPlaylistPublic(id, public) => self.set_playlist_public(id, public, cx),
+            Action::DeletePlaylist { id, name } => {
+                self.confirm_delete = Some((id, name));
+                cx.notify();
+            }
+            Action::ShowCredits => {
+                self.right_panel = true;
+                self.friends_view = false;
+                cx.notify();
+            }
             Action::Settings => self.open_settings(window, cx),
             Action::LogOut => self.log_out(cx),
         }
+    }
+
+    fn placeholder_track(&self) -> crate::api::Track {
+        serde_json::from_value(serde_json::json!({"uri": "", "name": ""})).expect("minimal track")
+    }
+
+    /// Add items to one of your playlists; its page reloads next time.
+    pub fn add_to_playlist(&mut self, playlist: String, uris: Vec<String>, cx: &mut Context<Self>) {
+        if uris.is_empty() {
+            return;
+        }
+        self.collections.remove(&format!("playlist:{playlist}"));
+        let api = self.api.clone();
+        cx.spawn(async move |_, _| {
+            if let Err(e) = rt::run(async move { api.add_to_playlist(&playlist, &uris).await }).await {
+                log::warn!("add to playlist: {e:#}");
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Take a track off one of your playlists (it disappears at once).
+    pub fn remove_from_playlist(&mut self, playlist: String, uri: String, cx: &mut Context<Self>) {
+        if let Some(Load::Ready(c)) = self.collections.get_mut(&format!("playlist:{playlist}")) {
+            c.tracks.retain(|t| t.uri != uri);
+            c.list.reset(c.tracks.len() + 2);
+        }
+        let api = self.api.clone();
+        cx.spawn(async move |_, _| {
+            if let Err(e) = rt::run(async move { api.remove_from_playlist(&playlist, &uri).await }).await {
+                log::warn!("remove from playlist: {e:#}");
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn set_playlist_public(&mut self, id: String, public: bool, cx: &mut Context<Self>) {
+        if let Some(p) = self.my_playlists.iter_mut().find(|p| p.id == id) {
+            p.public = Some(public);
+        }
+        let api = self.api.clone();
+        cx.spawn(async move |_, _| {
+            if let Err(e) = rt::run(async move { api.set_playlist_public(&id, public).await }).await {
+                log::warn!("make playlist public={public}: {e:#}");
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// "Delete" in Spotify unfollows your own playlist: it leaves Your Library.
+    pub fn delete_playlist(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm_delete = None;
+        let route = Route::Playlist(id.clone());
+        if let Load::Ready(tiles) = &mut self.library {
+            tiles.retain(|t| t.route != route);
+        }
+        self.my_playlists.retain(|p| p.id != id);
+        if *self.route() == route {
+            self.navigate(Route::Home, window, cx);
+        }
+        let api = self.api.clone();
+        cx.spawn(async move |_, _| {
+            if let Err(e) = rt::run(async move { api.set_followed_playlist(&id, false).await }).await {
+                log::warn!("delete playlist: {e:#}");
+            }
+        })
+        .detach();
+        cx.notify();
     }
 
     /// Append tracks to the user queue, in page order.
@@ -191,6 +304,11 @@ impl Root {
     /// Library "+" -> "Create a new playlist": make "My Playlist #N", put it
     /// first in the library and open it.
     pub fn create_playlist(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.create_playlist_with(Vec::new(), window, cx)
+    }
+
+    /// A new "My Playlist #N", holding `uris` (empty for a blank one).
+    pub fn create_playlist_with(&mut self, uris: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(me) = self.me.clone() else {
             log::warn!("create playlist: profile not loaded yet");
             return;
@@ -203,7 +321,14 @@ impl Root {
         };
         let api = self.api.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let res = rt::run(async move { api.create_playlist(&me.id, &name).await }).await;
+            let res = rt::run(async move {
+                let p = api.create_playlist(&me.id, &name).await?;
+                if !uris.is_empty() {
+                    api.add_to_playlist(&p.id, &uris).await?;
+                }
+                anyhow::Ok(p)
+            })
+            .await;
             let p = match res {
                 Ok(p) => p,
                 Err(e) => {

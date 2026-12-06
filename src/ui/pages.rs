@@ -589,6 +589,7 @@ impl Root {
         let cover = self.tile_cover(&tile, size, px(6.), cx);
         let playing = self.playback.is_current_context(&tile.route) && self.playback.playing;
         let route = tile.route.clone();
+        let recent_tile = tile.clone();
         let play = tile.route.clone();
         let hkey: SharedString = format!("card-{ix}").into();
         let ht = self.hover_t(&hkey);
@@ -596,6 +597,7 @@ impl Root {
         let reveal = if playing { 1. } else if playable { ht } else { 0. };
         div()
             .id(("card", ix))
+            .on_mouse_down(gpui::MouseButton::Right, Self::item_menu_handler(tile.clone(), cx))
             .on_hover(self.on_hover_fade(hkey, cx))
             .group("card")
             .w(px(width))
@@ -651,11 +653,14 @@ impl Root {
                             .when(!tile.subtitle.is_empty(), |d| d.child(SharedString::from(tile.subtitle.replace('\n', " ")))),
                     ),
             )
-            .on_click(cx.listener(move |this, _, window, cx| match &route {
-                Route::Browse(uri) if uri.starts_with("spotify:user:") => {
-                    cx.open_url(&format!("https://open.spotify.com/user/{}", uri.trim_start_matches("spotify:user:")))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.note_search_tile(&recent_tile);
+                match &route {
+                    Route::Browse(uri) if uri.starts_with("spotify:user:") => {
+                        cx.open_url(&format!("https://open.spotify.com/user/{}", uri.trim_start_matches("spotify:user:")))
+                    }
+                    _ => this.navigate(route.clone(), window, cx),
                 }
-                _ => this.navigate(route.clone(), window, cx),
             }))
             .into_any_element()
     }
@@ -1409,6 +1414,11 @@ impl Root {
                 _ => return,
             },
         };
+        if matches!(source, RowSource::Search | RowSource::SearchEpisodes) {
+            if let Some(item) = tracks.get(ix).and_then(crate::recent::RecentItem::song) {
+                self.remember_search(item);
+            }
+        }
         self.play_tracks(tracks, ix, ctx, cx);
     }
 

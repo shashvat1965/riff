@@ -557,6 +557,13 @@ pub struct Root {
     pub menu: Option<crate::ui::menu::ContextMenu>,
     /// Open popover (devices, page "...", library "+", avatar).
     pub popup: Option<crate::ui::popup::Popup>,
+    /// The open menu item whose submenu shows.
+    pub popup_sub: Option<usize>,
+    /// Your playlists as Spotify lists them (owner, public flag).
+    pub my_playlists: Vec<Playlist>,
+    /// "Delete from Your Library?" for a playlist: (id, name).
+    pub confirm_delete: Option<(String, String)>,
+    pub recent_searches: Vec<crate::recent::RecentItem>,
     /// The popover an outside click just closed, so the click on its own button doesn't reopen it.
     popup_dismissed: Option<(&'static str, Instant)>,
     pub devices: crate::ui::popup::DevicesUi,
@@ -634,6 +641,10 @@ impl Root {
             menu: None,
             popup: None,
             popup_dismissed: None,
+            popup_sub: None,
+            my_playlists: Vec::new(),
+            confirm_delete: None,
+            recent_searches: crate::recent::load(),
             devices: crate::ui::popup::DevicesUi::new(),
             settings: crate::ui::settings::SettingsUi::new(cx),
             about: None,
@@ -1118,6 +1129,7 @@ impl Root {
         if snap.me.is_some() {
             self.me = snap.me.clone();
         }
+        self.my_playlists = snap.playlists.clone();
         let mut tiles = vec![Tile::liked(snap.liked_count.map(|n| n as usize))];
         tiles.extend(snap.playlists.iter().map(Tile::playlist));
         tiles.extend(snap.albums.iter().map(Tile::album));

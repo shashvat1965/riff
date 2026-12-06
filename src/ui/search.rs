@@ -760,9 +760,13 @@ impl Root {
                         }
                     },
                 ));
+                let recent_tile = tile.clone();
                 top_result_card(top_w, beside, cover, round, title, sub, play_btn, playing)
                     .on_click(cx.listener(move |this, _, window, cx| match &click {
-                        TopClick::Open(r) => this.navigate(r.clone(), window, cx),
+                        TopClick::Open(r) => {
+                            this.note_search_tile(&recent_tile);
+                            this.navigate(r.clone(), window, cx)
+                        }
                         TopClick::PlaySong(i) => this.play_from(&RowSource::Search, *i, cx),
                     }))
                     .into_any_element()
@@ -1137,5 +1141,162 @@ mod tests {
     #[test]
     fn fallback_is_nonempty() {
         assert!(fallback_categories().len() >= 20);
+    }
+}
+
+// ------------------------------------------------------- recent searches
+
+impl Root {
+    /// Remember a result card opened from a search with a query.
+    pub fn note_search_tile(&mut self, tile: &Tile) {
+        if matches!(self.route(), Route::Search(q) if !q.is_empty()) {
+            if let Some(item) = crate::recent::RecentItem::tile(tile) {
+                self.remember_search(item);
+            }
+        }
+    }
+
+    pub fn remember_search(&mut self, item: crate::recent::RecentItem) {
+        crate::recent::push(&mut self.recent_searches, item);
+        crate::recent::save(&self.recent_searches);
+    }
+
+    fn forget_search(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix < self.recent_searches.len() {
+            self.recent_searches.remove(ix);
+            crate::recent::save(&self.recent_searches);
+            cx.notify();
+        }
+    }
+
+    fn open_recent(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.recent_searches.get(ix).cloned() else { return };
+        // Spotify moves a reopened row back to the top.
+        self.remember_search(item.clone());
+        match (&item.track, item.route()) {
+            (Some(t), _) => {
+                window.focus(&self.root_focus);
+                self.play_tracks(vec![t.clone()], 0, None, cx);
+                cx.notify();
+            }
+            (None, Some(Route::Browse(uri))) if uri.starts_with("spotify:user:") => {
+                window.focus(&self.root_focus);
+                cx.open_url(&format!("https://open.spotify.com/user/{}", uri.trim_start_matches("spotify:user:")));
+                cx.notify();
+            }
+            (None, Some(route)) => self.navigate(route, window, cx),
+            (None, None) => {}
+        }
+    }
+
+    /// Spotify's dropdown under the focused, empty search field: a #282828
+    /// card, "Recent searches", then 64px rows (48px cover, title, kind line),
+    /// an × on hover to forget one.
+    pub(super) fn render_recent_searches(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.recent_searches.is_empty() {
+            return None;
+        }
+        let items = self.recent_searches.clone();
+        let mut list = div()
+            .id("recent-list")
+            .flex()
+            .flex_col()
+            .max_h(px(420.))
+            .overflow_y_scroll()
+            .pb_2();
+        for (ix, item) in items.iter().enumerate() {
+            let cover = self.cover(item.image.as_deref(), px(48.), px(4.), item.round(), cx);
+            list = list.child(
+                div()
+                    .id(("recent-row", ix))
+                    .group("recent-row")
+                    .h(px(64.))
+                    .mx_2()
+                    .px_2()
+                    .rounded(px(4.))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(gpui::rgb(0x3e3e3e)))
+                    .child(div().flex_none().child(cover))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_base()
+                                    .line_height(px(22.))
+                                    .text_color(theme::text())
+                                    .child(SharedString::from(item.title.clone())),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .line_height(px(19.))
+                                    .text_color(theme::subdued())
+                                    .when(item.explicit, |d| d.child(super::podcast::explicit_badge()))
+                                    .child(div().truncate().child(SharedString::from(item.subtitle.clone()))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(("recent-forget", ix))
+                            .flex_none()
+                            .size(px(32.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .invisible()
+                            .group_hover("recent-row", |s| s.visible())
+                            .child(super::icon("close", px(16.), theme::subdued()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.forget_search(ix, cx);
+                            })),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.open_recent(ix, window, cx);
+                    })),
+            );
+        }
+        Some(
+            gpui::deferred(
+                div()
+                    .id("recent-searches")
+                    .occlude()
+                    .absolute()
+                    .top(px(54.))
+                    .left_0()
+                    .w(px(474.))
+                    .rounded(px(8.))
+                    .bg(gpui::rgb(0x282828))
+                    .shadow_lg()
+                    .cursor_default()
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .px_4()
+                            .pt_4()
+                            .pb_2()
+                            .text_base()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::text())
+                            .child("Recent searches"),
+                    )
+                    .child(list),
+            )
+            .with_priority(5)
+            .into_any_element(),
+        )
     }
 }

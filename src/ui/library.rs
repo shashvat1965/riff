@@ -585,6 +585,7 @@ impl Root {
         let route = tile.route.clone();
         div()
             .id(("lib-rail-row", ix))
+            .on_mouse_down(MouseButton::Right, Self::item_menu_handler(tile.clone(), cx))
             .h(px(64.))
             .flex()
             .items_center()
@@ -614,6 +615,7 @@ impl Root {
 
         let row = div()
             .id(("lib-row", ix))
+            .on_mouse_down(MouseButton::Right, Self::item_menu_handler(tile.clone(), cx))
             .on_hover(self.on_hover_fade(hkey, cx))
             .w_full()
             .group("lib-row")
