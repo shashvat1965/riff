@@ -25,7 +25,9 @@ impl Root {
     pub fn open_item_menu(&mut self, tile: Tile, position: Point<Pixels>, cx: &mut Context<Self>) {
         self.menu = None;
         self.popup_sub = None;
-        self.popup = Some(Popup { kind: PopupKind::Item(Box::new(tile)), at: position });
+        let kind = PopupKind::Item(Box::new(tile));
+        self.prefetch_menu_state(&kind, cx);
+        self.popup = Some(Popup { kind, at: position });
         cx.notify();
     }
 

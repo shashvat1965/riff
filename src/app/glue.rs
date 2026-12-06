@@ -28,6 +28,7 @@ pub fn route_key(route: &Route) -> String {
         Route::Browse(uri) => format!("browse:{uri}"),
         // A "Show all" grid is never a playback context; restore to Home.
         Route::Section(_) => "home".into(),
+        Route::Folder(hash) => format!("folder:{hash}"),
     }
 }
 
@@ -46,6 +47,7 @@ pub fn route_from_key(key: &str) -> Option<Route> {
         Some(("show", id)) => Route::Show(id.into()),
         Some(("episode", id)) => Route::Episode(id.into()),
         Some(("browse", uri)) => Route::Browse(uri.into()),
+        Some(("folder", hash)) => Route::Folder(hash.into()),
         Some(("search", q)) => Route::Search(q.into()),
         _ => return None,
     })

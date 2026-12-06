@@ -1129,6 +1129,38 @@ impl Api {
         Ok(())
     }
 
+    /// Rename a playlist and set (or clear) its description.
+    pub async fn set_playlist_details(&self, id: &str, name: &str, description: &str) -> Result<()> {
+        let body = serde_json::json!({ "name": name, "description": description });
+        self.send_body(reqwest::Method::PUT, &format!("playlists/{id}"), Some(&body)).await?;
+        Ok(())
+    }
+
+    /// Whether you follow a user (a profile's Follow button).
+    pub async fn following_user(&self, user_id: &str) -> Result<bool> {
+        let url = format!("me/following/contains?type=user&ids={user_id}");
+        let v: Vec<bool> = match self.get::<Vec<bool>>(&url).await {
+            Err(e) if self.own_id && is_refused(&e) => match self.shared_api() {
+                Some(api) => api.get(&url).await?,
+                None => return Err(e),
+            },
+            r => r?,
+        };
+        Ok(v.first().copied().unwrap_or(false))
+    }
+
+    pub async fn set_following_user(&self, user_id: &str, follow: bool) -> Result<()> {
+        let method = if follow { reqwest::Method::PUT } else { reqwest::Method::DELETE };
+        let url = format!("me/following?type=user&ids={user_id}");
+        match self.send(method.clone(), &url).await {
+            Err(e) if self.own_id && is_refused(&e) => match self.shared_api() {
+                Some(api) => api.send(method, &url).await.map(|_| ()),
+                None => Err(e),
+            },
+            r => r.map(|_| ()),
+        }
+    }
+
     pub async fn set_saved_episode(&self, id: &str, saved: bool) -> Result<()> {
         let method = if saved { reqwest::Method::PUT } else { reqwest::Method::DELETE };
         self.send(method, &format!("me/episodes?ids={id}")).await?;

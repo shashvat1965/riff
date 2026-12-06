@@ -291,6 +291,7 @@ impl Root {
             Route::Search(_) => self.render_search(window, cx),
             Route::Artist(id) => self.render_artist(&id, cx),
             Route::Section(key) => self.render_section(&key, cx),
+            Route::Folder(hash) => self.render_folder_page(&hash, cx),
             Route::Episode(id) => self.render_episode_page(&id, cx),
             Route::Browse(uri) => self.render_browse_page(&uri, cx),
             route => self.render_collection_page(&route, cx),
@@ -585,7 +586,7 @@ impl Root {
         let size = px(width - 24.);
         let artist = tile.kind == TileKind::Artist;
         let profile = tile.kind == TileKind::Profile;
-        let playable = !matches!(tile.kind, TileKind::Page | TileKind::Profile);
+        let playable = !matches!(tile.kind, TileKind::Page | TileKind::Profile | TileKind::Folder);
         let cover = self.tile_cover(&tile, size, px(6.), cx);
         let playing = self.playback.is_current_context(&tile.route) && self.playback.playing;
         let route = tile.route.clone();
@@ -717,6 +718,84 @@ impl Root {
                     .child(div().text_3xl().font_weight(FontWeight::BOLD).child(title))
                     .child(grid),
             )
+            .into_any_element()
+    }
+
+    // -------------------------------------------------------------- folder
+
+    /// A folder's page: Spotify's header (folder cover, "Folder", its name,
+    /// how many playlists) over a grid of what it holds.
+    fn render_folder_page(&mut self, hash: &str, cx: &mut Context<Self>) -> AnyElement {
+        let Some(root) = self.rootlist.clone() else { return skeleton::collection_page() };
+        let Some(folder) = root.folder(hash).cloned() else {
+            return centered_message("This folder isn't in Your Library", None);
+        };
+        let tiles = match &self.library {
+            Load::Ready(t) => super::library::apply_folders(t, &root, Some(hash)),
+            _ => Vec::new(),
+        };
+        let count = root.playlist_count(hash);
+        let mut grid = div().flex().flex_wrap().mx(px(-CARD_GUTTER));
+        for (i, tile) in tiles.into_iter().take(GRID_CAP).enumerate() {
+            grid = grid.child(self.render_card(i, tile, cx));
+        }
+        let menu_route = Route::Folder(hash.to_string());
+        div()
+            .id(SharedString::from(format!("folder-{hash}")))
+            .size_full()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .gap_6()
+                    .px_6()
+                    .pt(px(64.))
+                    .pb_6()
+                    .bg(gpui::linear_gradient(
+                        180.,
+                        gpui::linear_color_stop(gpui::rgb(0x535353), 0.),
+                        gpui::linear_color_stop(gpui::rgb(0x2a2a2a), 1.),
+                    ))
+                    .child(super::folder_cover(px(232.), px(4.)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .min_w_0()
+                            .child(div().text_sm().child("Folder"))
+                            .child(
+                                div()
+                                    .text_size(px(72.))
+                                    .line_height(px(80.))
+                                    .font_weight(FontWeight::BLACK)
+                                    .truncate()
+                                    .child(SharedString::from(folder.name.clone())),
+                            )
+                            .child(div().text_sm().font_weight(FontWeight::BOLD).child(SharedString::from(match count {
+                                1 => "1 playlist".to_string(),
+                                n => format!("{n} playlists"),
+                            }))),
+                    ),
+            )
+            .child(
+                div()
+                    .px_6()
+                    .py_6()
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .id("folder-more")
+                            .cursor_pointer()
+                            .child(icon("dots", px(32.), theme::subdued()))
+                            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+                                this.toggle_popup(PopupKind::Collection(menu_route.clone()), ev.position(), cx)
+                            })),
+                    ),
+            )
+            .child(div().px_6().pb_10().child(grid))
             .into_any_element()
     }
 

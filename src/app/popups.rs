@@ -39,8 +39,27 @@ impl Root {
         if kind == PopupKind::Devices {
             self.refresh_devices(cx);
         }
+        self.prefetch_menu_state(&kind, cx);
         self.popup = Some(Popup { kind, at });
         cx.notify();
+    }
+
+    /// What a page menu shows that lives on Spotify's side: the taste-profile,
+    /// Don't-play and follow states.
+    pub fn prefetch_menu_state(&mut self, kind: &PopupKind, cx: &mut Context<Self>) {
+        let route = match kind {
+            PopupKind::Collection(r) => r.clone(),
+            PopupKind::Item(t) => t.route.clone(),
+            _ => return,
+        };
+        match route {
+            Route::Playlist(id) => self.prefetch_collection("ignoreinrecs", format!("spotify:playlist:{id}"), cx),
+            Route::Artist(id) => self.prefetch_collection("artistban", format!("spotify:artist:{id}"), cx),
+            Route::Browse(uri) if uri.starts_with("spotify:user:") => {
+                self.prefetch_following_user(uri.trim_start_matches("spotify:user:").to_string(), cx)
+            }
+            _ => {}
+        }
     }
 
     /// Outside click: close and remember which popover, see REOPEN_GUARD.
@@ -102,6 +121,31 @@ impl Root {
                 self.friends_view = false;
                 cx.notify();
             }
+            Action::Radio(seed) => self.go_to_radio(seed, window, cx),
+            Action::Embed { title, code } => {
+                self.dialog = Some(crate::ui::dialogs::Dialog::Embed { title, code });
+                cx.notify();
+            }
+            Action::ToggleExclude(uri) => self.toggle_collection("ignoreinrecs", uri, cx),
+            Action::ToggleArtistBan(uri) => self.toggle_collection("artistban", uri, cx),
+            Action::InviteCollaborators(id) => self.invite_collaborators(id, cx),
+            Action::EditDetails(id) => self.open_edit_details(id, window, cx),
+            Action::MoveToFolder { playlist, folder } => self.move_to_folder(playlist, folder, cx),
+            Action::NewFolder(with) => self.create_folder(with, window, cx),
+            Action::RenameFolder(hash) => {
+                let name = self.folder_name(&hash);
+                self.open_folder_name(Some(hash), &name, window, cx)
+            }
+            Action::DeleteFolder(hash) => {
+                let name = self.folder_name(&hash);
+                self.dialog = Some(crate::ui::dialogs::Dialog::DeleteFolder { hash, name });
+                cx.notify();
+            }
+            Action::StartJam(route) => self.start_jam(route, cx),
+            Action::NewBlend => self.blend_invite(cx),
+            Action::TogglePrivateSession => self.toggle_private_session(cx),
+            Action::SetOnProfile(id, on) => self.set_on_profile(id, on, cx),
+            Action::ToggleFollowUser(id) => self.toggle_follow_user(id, cx),
             Action::Settings => self.open_settings(window, cx),
             Action::LogOut => self.log_out(cx),
         }

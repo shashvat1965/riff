@@ -24,6 +24,7 @@ mod glue;
 pub use glue::route_key as route_key_pub;
 
 mod popups;
+mod extras;
 
 mod settings;
 
@@ -51,6 +52,8 @@ pub enum Route {
     /// "Show all" grid. Keys: recent, top-artists, playlists, albums,
     /// on-repeat, disco:<artist id>, related:<artist id>.
     Section(String),
+    /// A folder of playlists in Your Library (its rootlist hash).
+    Folder(String),
 }
 
 impl Route {
@@ -86,6 +89,8 @@ pub enum TileKind {
     Page,
     /// A user's profile (search's "Profiles"); opens on the web.
     Profile,
+    /// A folder of playlists in Your Library.
+    Folder,
 }
 
 #[derive(Clone)]
@@ -206,6 +211,19 @@ impl Tile {
             kind: TileKind::Show,
         }
     }
+    pub fn folder(hash: &str, name: &str, count: usize) -> Self {
+        Tile {
+            title: name.to_string().into(),
+            subtitle: match count {
+                1 => "1 playlist".into(),
+                n => format!("{n} playlists").into(),
+            },
+            image: None,
+            route: Route::Folder(hash.to_string()),
+            kind: TileKind::Folder,
+        }
+    }
+
     pub fn liked(count: Option<usize>) -> Self {
         Tile {
             title: "Liked Songs".into(),
@@ -564,6 +582,22 @@ pub struct Root {
     /// "Delete from Your Library?" for a playlist: (id, name).
     pub confirm_delete: Option<(String, String)>,
     pub recent_searches: Vec<crate::recent::RecentItem>,
+    /// Your Library's folders (and which playlists are on your profile).
+    pub rootlist: Option<crate::spot::Rootlist>,
+    /// "Exclude from your taste profile" state by uri (`ignoreinrecs`).
+    pub excluded: HashMap<String, bool>,
+    /// "Don't play this artist" state by artist uri (`artistban`).
+    pub banned: HashMap<String, bool>,
+    /// Profiles you follow, by user id.
+    pub following_users: HashMap<String, bool>,
+    /// Private session: Riff keeps no history of what you play.
+    pub private_session: bool,
+    /// The blue notice at the bottom ("Link copied to clipboard"), and a
+    /// counter so an older one's timer doesn't clear a newer one.
+    pub toast: Option<(SharedString, u64)>,
+    pub dialog: Option<crate::ui::dialogs::Dialog>,
+    /// The Jam you're hosting.
+    pub jam: Option<crate::spot::Jam>,
     /// The popover an outside click just closed, so the click on its own button doesn't reopen it.
     popup_dismissed: Option<(&'static str, Instant)>,
     pub devices: crate::ui::popup::DevicesUi,
@@ -645,6 +679,14 @@ impl Root {
             my_playlists: Vec::new(),
             confirm_delete: None,
             recent_searches: crate::recent::load(),
+            rootlist: None,
+            excluded: HashMap::new(),
+            banned: HashMap::new(),
+            following_users: HashMap::new(),
+            private_session: false,
+            toast: None,
+            dialog: None,
+            jam: None,
             devices: crate::ui::popup::DevicesUi::new(),
             settings: crate::ui::settings::SettingsUi::new(cx),
             about: None,
@@ -948,6 +990,8 @@ impl Root {
                     Ok(snap) => {
                         crate::mark("network refresh done");
                         this.apply_snapshot(&snap);
+                        // Folders come from Spotify's own rootlist, after the library.
+                        this.load_rootlist(cx);
                         if std::env::var_os("RIFF_SHOT").is_none() {
                             std::thread::spawn(move || snap.save());
                         }
@@ -1224,6 +1268,10 @@ impl Root {
             self.hist_idx = self.history.len() - 1;
         }
         self.lib.touch(&route);
+        // A folder opens in Your Library too.
+        if let Route::Folder(hash) = &route {
+            self.lib.folder = Some(hash.clone());
+        }
         if matches!(route, Route::Search(_)) {
             window.focus(&self.search_focus);
         } else if self.search_focus.is_focused(window) {
@@ -1839,6 +1887,9 @@ impl Root {
 
     /// Play a route's tracks from the start (card play buttons).
     pub fn play_route(&mut self, route: &Route, cx: &mut Context<Self>) {
+        if matches!(route, Route::Folder(_)) {
+            return;
+        }
         if self.playback.is_current_context(route) && self.playback.current().is_some() {
             self.toggle_play(cx);
             return;

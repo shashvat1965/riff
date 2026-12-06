@@ -1157,6 +1157,9 @@ impl Root {
     }
 
     pub fn remember_search(&mut self, item: crate::recent::RecentItem) {
+        if self.private_session {
+            return;
+        }
         crate::recent::push(&mut self.recent_searches, item);
         crate::recent::save(&self.recent_searches);
     }

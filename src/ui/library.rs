@@ -48,6 +48,8 @@ pub struct LibraryUi {
     pub menu_open: bool,
     /// Routes of library items opened this session, most recent first.
     pub recent: Vec<Route>,
+    /// The folder the list is showing (its hash), or the top level.
+    pub folder: Option<String>,
 }
 
 impl LibraryUi {
@@ -61,6 +63,7 @@ impl LibraryUi {
             collapsed: false,
             menu_open: false,
             recent: Vec::new(),
+            folder: None,
         }
     }
 
@@ -84,7 +87,7 @@ fn matches_query(t: &Tile, q: &str) -> bool {
 fn matches_kind(t: &Tile, kind: Option<TileKind>) -> bool {
     match kind {
         None => true,
-        Some(TileKind::Playlist) => matches!(t.kind, TileKind::Playlist | TileKind::Liked),
+        Some(TileKind::Playlist) => matches!(t.kind, TileKind::Playlist | TileKind::Liked | TileKind::Folder),
         Some(k) => t.kind == k,
     }
 }
@@ -95,6 +98,58 @@ fn creator(t: &Tile) -> String {
         TileKind::Artist => t.title.to_lowercase(),
         TileKind::Liked => String::new(),
         _ => t.subtitle.rsplit('•').next().unwrap_or("").trim().to_lowercase(),
+    }
+}
+
+/// Your Library with folders: at the top level, playlists inside a folder
+/// give way to the folder's own row (placed where its first playlist was);
+/// inside a folder, only what it holds.
+pub fn apply_folders(tiles: &[Tile], root: &crate::spot::Rootlist, folder: Option<&str>) -> Vec<Tile> {
+    let folder_tile = |hash: &str| {
+        root.folder(hash).map(|f| Tile::folder(&f.hash, &f.name, root.playlist_count(&f.hash)))
+    };
+    match folder.and_then(|h| root.folder(h)) {
+        Some(f) => {
+            let mut out: Vec<Tile> = f.folders.iter().filter_map(|h| folder_tile(h)).collect();
+            out.extend(f.playlists.iter().filter_map(|id| {
+                tiles.iter().find(|t| t.route == Route::Playlist(id.clone())).cloned()
+            }));
+            out
+        }
+        None => {
+            let mut out = Vec::with_capacity(tiles.len());
+            let mut placed = std::collections::HashSet::new();
+            for t in tiles {
+                let Route::Playlist(id) = &t.route else {
+                    out.push(t.clone());
+                    continue;
+                };
+                // The outermost folder this playlist is in, if any.
+                let mut top = root.folder_of(id).map(|f| f.hash.clone());
+                while let Some(parent) = top.as_ref().and_then(|h| root.folder(h)).and_then(|f| f.parent.clone()) {
+                    top = Some(parent);
+                }
+                match top {
+                    None => out.push(t.clone()),
+                    Some(h) => {
+                        if placed.insert(h.clone()) {
+                            out.extend(folder_tile(&h));
+                        }
+                    }
+                }
+            }
+            // Empty folders (or ones holding only playlists not in the list)
+            // go right after the pinned rows.
+            let at = out.iter().take_while(|t| matches!(t.kind, TileKind::Liked) || t.route == Route::Episodes).count();
+            for h in &root.top_folders {
+                if !placed.contains(h) {
+                    if let Some(t) = folder_tile(h) {
+                        out.insert(at, t);
+                    }
+                }
+            }
+            out
+        }
     }
 }
 
@@ -153,10 +208,49 @@ impl Root {
     fn library_items(&self) -> Vec<Tile> {
         match &self.library {
             Load::Ready(tiles) => {
-                filter_sort(tiles, self.lib_filter, &self.lib.query, self.lib.sort, &self.lib.recent)
+                // Searching looks through everything; otherwise folders hold their playlists.
+                let shown = match (&self.rootlist, self.lib.query.trim().is_empty()) {
+                    (Some(root), true) => apply_folders(tiles, root, self.lib.folder.as_deref()),
+                    _ => tiles.clone(),
+                };
+                filter_sort(&shown, self.lib_filter, &self.lib.query, self.lib.sort, &self.lib.recent)
             }
             _ => Vec::new(),
         }
+    }
+
+    /// Inside a folder: a back row with its name above the list.
+    fn with_folder_header(&mut self, body: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+        let Some(hash) = self.lib.folder.clone() else { return body };
+        let name = self.folder_name(&hash);
+        let parent = self.rootlist.as_ref().and_then(|r| r.folder(&hash)).and_then(|f| f.parent.clone());
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id("lib-folder-back")
+                    .mx_2()
+                    .px_2()
+                    .h(px(40.))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::row_hover()))
+                    .child(icon("chevron_left", px(16.), theme::subdued()))
+                    .child(div().text_size(px(14.)).font_weight(FontWeight::BOLD).truncate().child(SharedString::from(name)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.lib.folder = parent.clone();
+                        cx.notify();
+                    })),
+            )
+            .child(body)
+            .into_any_element()
     }
 
     pub fn render_library(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -315,6 +409,7 @@ impl Root {
                 .into_any_element(),
             Load::Ready(_) => self.library_list(count, false, cx),
         };
+        let body = self.with_folder_header(body, cx);
 
         // Search-in-library: a magnifier that expands into an inline field.
         let search = if self.lib.search_open {
@@ -760,6 +855,36 @@ mod tests {
         let out = filter_sort(&sample(), None, "", LibSort::Creator, &[]);
         // "" (Liked), amy, daft punk (artist itself), the beatles, zed
         assert_eq!(titles(&out), ["Liked Songs", "Gym", "daft punk", "Abbey Road", "Road Trip"]);
+    }
+
+    #[test]
+    fn folders_gather_their_playlists() {
+        let tiles = vec![
+            tile("Liked Songs", "", Route::Liked, TileKind::Liked),
+            tile("A", "", Route::Playlist("a".into()), TileKind::Playlist),
+            tile("B", "", Route::Playlist("b".into()), TileKind::Playlist),
+            tile("C", "", Route::Playlist("c".into()), TileKind::Playlist),
+        ];
+        let uris: Vec<String> = [
+            "spotify:start-group:f1:Road",
+            "spotify:playlist:b",
+            "spotify:start-group:f2:Inner",
+            "spotify:playlist:c",
+            "spotify:end-group:f2",
+            "spotify:end-group:f1",
+            "spotify:start-group:f3:Empty",
+            "spotify:end-group:f3",
+            "spotify:playlist:a",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let root = crate::spot::parse_rootlist(&uris);
+        let top = apply_folders(&tiles, &root, None);
+        assert_eq!(titles(&top), ["Liked Songs", "Empty", "A", "Road"]);
+        assert_eq!(top[3].subtitle.as_ref(), "2 playlists");
+        assert_eq!(titles(&apply_folders(&tiles, &root, Some("f1"))), ["Inner", "B"]);
+        assert_eq!(titles(&apply_folders(&tiles, &root, Some("f2"))), ["C"]);
     }
 
     #[test]

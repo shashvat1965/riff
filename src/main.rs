@@ -10,6 +10,7 @@ mod heal;
 mod history;
 mod pathfinder;
 mod recent;
+mod spot;
 mod persist;
 mod rt;
 mod settings;

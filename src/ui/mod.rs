@@ -4,6 +4,7 @@
 mod library;
 pub mod menu;
 pub mod popup;
+pub mod dialogs;
 mod pages;
 mod fullplayer;
 mod player;
@@ -112,6 +113,19 @@ pub fn liked_cover(size: Pixels, radius: Pixels) -> Div {
         .child(icon("heart_filled", size * 0.38, gpui::white()))
 }
 
+/// A folder's cover: Spotify's folder glyph on a dark square.
+pub fn folder_cover(size: Pixels, radius: Pixels) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(size)
+        .rounded(radius)
+        .bg(gpui::rgb(0x282828))
+        .child(icon("m_folder", size * 0.42, theme::subdued()))
+}
+
 impl Root {
     pub fn cover(
         &mut self,
@@ -131,6 +145,9 @@ impl Root {
     pub fn tile_cover(&mut self, tile: &Tile, size: Pixels, radius: Pixels, cx: &mut Context<Self>) -> AnyElement {
         if tile.kind == TileKind::Liked {
             return liked_cover(size, radius).into_any_element();
+        }
+        if tile.kind == TileKind::Folder {
+            return folder_cover(size, radius).into_any_element();
         }
         if tile.route == Route::Episodes {
             return podcast::episodes_cover(size, radius).into_any_element();
@@ -346,6 +363,27 @@ impl Root {
                             })),
                     ),
             )
+            // Spotify's private-session badge: a blue lock and label.
+            .when(self.private_session, |d| {
+                d.child(
+                    div()
+                        .id("private-badge")
+                        .h(px(32.))
+                        .px_3()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .rounded_full()
+                        .bg(gpui::rgb(0x0d72ea))
+                        .cursor_pointer()
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(gpui::white())
+                        .child(icon("m_private", px(16.), gpui::white()))
+                        .child("Private session")
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_private_session(cx))),
+                )
+            })
             .child(
                 icon_button("friends", "friends", px(16.), self.right_panel && self.friends_view)
                     .size(px(32.))
@@ -382,6 +420,13 @@ impl Root {
             // The Settings window is modal: Escape closes it, nothing else reaches the app behind.
             if ks.key == "escape" {
                 self.close_settings(window, cx);
+            }
+            return;
+        }
+        if self.dialog.is_some() {
+            // Typing goes to the dialog's fields; Escape closes it.
+            if ks.key == "escape" {
+                self.close_dialog(cx);
             }
             return;
         }
@@ -561,6 +606,8 @@ impl Render for Root {
         let settings = self.render_settings(window, cx);
         let about = self.render_about_dialog(window, cx);
         let confirm = self.render_confirm_delete(cx);
+        let dialog = self.render_dialog(window, cx);
+        let toast = self.render_toast();
         let bar = self.render_player_bar(cx).into_any_element();
 
         let root = div()
@@ -608,6 +655,8 @@ impl Render for Root {
             .children(settings)
             .children(about)
             .children(confirm)
+            .children(dialog)
+            .children(toast)
             .into_any_element();
         if std::mem::take(&mut self.animating) {
             window.request_animation_frame();

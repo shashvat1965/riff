@@ -98,7 +98,7 @@ impl Social {
     }
 
     /// A connected session from the cached playback credentials, made on first use.
-    async fn session(&self) -> Result<Session> {
+    pub(crate) async fn session(&self) -> Result<Session> {
         let mut slot = self.session.lock().await;
         if let Some(s) = slot.as_ref().filter(|s| !s.is_invalid()) {
             return Ok(s.clone());

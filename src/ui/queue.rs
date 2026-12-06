@@ -107,6 +107,10 @@ impl Root {
     /// The current track started playing: put it at the top of the history.
     pub fn note_played(&mut self) {
         let Some(track) = self.playback.current().cloned() else { return };
+        // Private session: nothing is remembered.
+        if self.private_session {
+            return;
+        }
         if self.play_history.record(&track, chrono::Utc::now().timestamp_millis()) {
             let snapshot = crate::history::History { entries: self.play_history.entries.clone() };
             std::thread::spawn(move || snapshot.save());

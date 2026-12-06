@@ -105,6 +105,27 @@ pub enum Action {
     DeletePlaylist { id: String, name: String },
     /// The right panel's Now Playing view (credits live there).
     ShowCredits,
+    /// Spotify's radio playlist seeded by a song, artist, album or playlist uri.
+    Radio(String),
+    Embed { title: String, code: String },
+    /// `ignoreinrecs`: Exclude from / Include in your taste profile.
+    ToggleExclude(String),
+    /// `artistban`: Don't play this artist / allow again.
+    ToggleArtistBan(String),
+    InviteCollaborators(String),
+    EditDetails(String),
+    /// Into a folder (by hash), or out of every folder.
+    MoveToFolder { playlist: String, folder: Option<String> },
+    /// A new folder (holding this playlist).
+    NewFolder(Option<String>),
+    RenameFolder(String),
+    DeleteFolder(String),
+    /// Host a Jam; the page's tracks start if nothing is playing.
+    StartJam(Option<Route>),
+    NewBlend,
+    TogglePrivateSession,
+    SetOnProfile(String, bool),
+    ToggleFollowUser(String),
     Settings,
     LogOut,
 }
@@ -120,7 +141,7 @@ pub struct Item {
     pub sub: Option<Vec<Entry>>,
     /// Opens in the browser: an arrow-out icon at the right.
     pub external: bool,
-    /// Green label and icon (Liked Songs saved, etc. use their own icons instead).
+    /// A checkable item that is on: a green check at the right.
     pub accent: bool,
 }
 
@@ -206,9 +227,14 @@ fn share(route: &Route) -> Entry {
         n => format!("Copy {} Link", capitalise(n)),
     };
     let embed = format!("Embed {noun}");
+    let id = url.rsplit('/').next().unwrap_or_default().to_string();
+    let code = crate::spot::embed_code(noun, &id);
     Item::submenu(
         "Share",
-        vec![Item::new(copy, Action::CopyLink(url)).icon("m_link").entry(), Item::unavailable(embed).icon("m_embed").entry()],
+        vec![
+            Item::new(copy, Action::CopyLink(url)).icon("m_link").entry(),
+            Item::new(embed.clone(), Action::Embed { title: capitalise(&embed), code }).icon("m_embed").entry(),
+        ],
     )
     .icon("m_share")
     .key("S")
@@ -253,6 +279,70 @@ pub struct MenuCtx<'a> {
     /// The playlist page the row is on, when it is yours (rows can be removed).
     pub in_own_playlist: Option<String>,
     pub current: bool,
+    /// Excluded from your taste profile.
+    pub excluded: bool,
+    /// An artist you chose not to hear.
+    pub banned: bool,
+    /// The playlist shows on your profile.
+    pub on_profile: bool,
+    /// Your folders (hash, name), for Move to folder.
+    pub folders: &'a [(String, String)],
+    /// The folder the playlist is in.
+    pub in_folder: Option<String>,
+}
+
+impl<'a> MenuCtx<'a> {
+    pub fn new(own: &'a [(String, String)], folders: &'a [(String, String)]) -> Self {
+        MenuCtx {
+            own,
+            liked: false,
+            saved: false,
+            owned: false,
+            public: false,
+            has_tracks: false,
+            in_own_playlist: None,
+            current: false,
+            excluded: false,
+            banned: false,
+            on_profile: false,
+            folders,
+            in_folder: None,
+        }
+    }
+}
+
+/// Move to folder ▸: Create folder, then your folders.
+fn folder_targets(playlist: &str, m: &MenuCtx) -> Vec<Entry> {
+    let mut v = vec![Item::new("Create folder", Action::NewFolder(Some(playlist.to_string()))).icon("m_folder").entry()];
+    let others: Vec<&(String, String)> = m.folders.iter().filter(|(h, _)| Some(h) != m.in_folder.as_ref()).collect();
+    if !others.is_empty() {
+        v.push(Entry::Divider);
+    }
+    for (hash, name) in others {
+        v.push(Item::new(name.clone(), Action::MoveToFolder { playlist: playlist.to_string(), folder: Some(hash.clone()) }).entry());
+    }
+    v
+}
+
+fn exclude_item(uri: String, m: &MenuCtx) -> Entry {
+    if m.excluded {
+        Item::new("Include in your taste profile", Action::ToggleExclude(uri)).icon("m_exclude").entry()
+    } else {
+        Item::new("Exclude from your taste profile", Action::ToggleExclude(uri)).icon("m_exclude").entry()
+    }
+}
+
+fn report_item(uri: &str) -> Entry {
+    Item::new("Report", Action::OpenUrl(crate::spot::report_url(uri))).icon("m_report").external().entry()
+}
+
+/// Move to folder, plus Remove from folders when it's in one.
+fn folder_items(playlist: &str, m: &MenuCtx) -> Vec<Entry> {
+    let mut v = vec![Item::submenu("Move to folder", folder_targets(playlist, m)).icon("m_folder").entry()];
+    if m.in_folder.is_some() {
+        v.push(Item::new("Remove from folders", Action::MoveToFolder { playlist: playlist.to_string(), folder: None }).entry());
+    }
+    v
 }
 
 /// A track (or episode) row.
@@ -287,7 +377,7 @@ pub fn track_entries(t: &Track, m: &MenuCtx) -> Vec<Entry> {
     }
     v.push(Item::new("Add to queue", Action::QueueTrack(Box::new(t.clone()))).icon("m_queue_add").key("Q").entry());
     v.push(Entry::Divider);
-    v.push(Item::unavailable("Go to song radio").icon("m_radio").entry());
+    v.push(Item::new("Go to song radio", Action::Radio(t.uri.clone())).icon("m_radio").enabled(t.id.is_some()).entry());
     let artists: Vec<(String, String)> = t.artists.iter().filter_map(|a| Some((a.id.clone()?, a.name.clone()))).collect();
     v.push(match artists.as_slice() {
         [] => Item::unavailable("Go to artist").icon("m_artist").entry(),
@@ -311,7 +401,9 @@ pub fn track_entries(t: &Track, m: &MenuCtx) -> Vec<Entry> {
             "Share",
             vec![
                 Item::new("Copy Song Link", Action::CopyLink(format!("https://open.spotify.com/track/{id}"))).icon("m_link").entry(),
-                Item::unavailable("Embed track").icon("m_embed").entry(),
+                Item::new("Embed track", Action::Embed { title: "Embed track".into(), code: crate::spot::embed_code("track", id) })
+                    .icon("m_embed")
+                    .entry(),
             ],
         )
         .icon("m_share")
@@ -334,42 +426,68 @@ pub fn page_entries(route: &Route, tile: &Tile, m: &MenuCtx) -> Vec<Entry> {
         }
     };
     match route {
-        Route::Playlist(id) if m.owned => vec![
-            queue,
-            Item::unavailable("Start a Jam").icon("m_jam").entry(),
-            Entry::Divider,
-            Item::unavailable("Add to profile").entry(),
-            Entry::Divider,
-            Item::unavailable("Edit details").icon("m_pencil").entry(),
-            Item::new("Delete", Action::DeletePlaylist { id: id.clone(), name: tile.title.to_string() }).key("⌫").entry(),
-            Item::unavailable("Download").icon("m_download").entry(),
-            Entry::Divider,
-            Item::new(if m.public { "Make private" } else { "Make public" }, Action::SetPlaylistPublic(id.clone(), !m.public)).entry(),
-            Item::unavailable("Invite collaborators").entry(),
-            Item::unavailable("Exclude from your taste profile").entry(),
-            Item::submenu("Move to folder", Vec::new()).entry(),
-            Item::submenu("Add to other playlist", playlist_targets(m.own, None, Some(route.clone()), Some(id))).enabled(m.has_tracks).entry(),
-            Entry::Divider,
-            share(route),
-        ],
-        Route::Playlist(id) => {
-            let mut v = vec![queue, Item::unavailable("Start a Jam").icon("m_jam").entry(), Entry::Divider, library(m.saved)];
-            v.push(Item::unavailable("Download").icon("m_download").entry());
-            v.push(Entry::Divider);
-            v.push(Item::unavailable("Exclude from your taste profile").entry());
-            v.push(Item::unavailable("Report").icon("m_report").entry());
-            if m.saved {
-                v.push(Item::submenu("Move to folder", Vec::new()).entry());
-            }
-            v.push(Item::submenu("Add to other playlist", playlist_targets(m.own, None, Some(route.clone()), Some(id))).enabled(m.has_tracks).entry());
+        Route::Playlist(id) if m.owned => {
+            let uri = format!("spotify:playlist:{id}");
+            let mut v = vec![
+                queue,
+                Item::new("Start a Jam", Action::StartJam(Some(route.clone()))).icon("m_jam").entry(),
+                Entry::Divider,
+                if m.on_profile {
+                    Item::new("Remove from profile", Action::SetOnProfile(id.clone(), false)).icon("m_profile_add").entry()
+                } else {
+                    Item::new("Add to profile", Action::SetOnProfile(id.clone(), true)).icon("m_profile_add").entry()
+                },
+                Entry::Divider,
+                Item::new("Edit details", Action::EditDetails(id.clone())).icon("m_pencil").entry(),
+                Item::new("Delete", Action::DeletePlaylist { id: id.clone(), name: tile.title.to_string() }).icon("m_trash").key("⌫").entry(),
+                Item::unavailable("Download").icon("m_download").entry(),
+                Entry::Divider,
+                Item::new(if m.public { "Make private" } else { "Make public" }, Action::SetPlaylistPublic(id.clone(), !m.public))
+                    .icon("m_lock")
+                    .entry(),
+                Item::new("Invite collaborators", Action::InviteCollaborators(id.clone())).icon("m_collab").entry(),
+                exclude_item(uri, m),
+            ];
+            v.extend(folder_items(id, m));
+            v.push(
+                Item::submenu("Add to other playlist", playlist_targets(m.own, None, Some(route.clone()), Some(id)))
+                    .icon("plus")
+                    .enabled(m.has_tracks)
+                    .entry(),
+            );
             v.push(Entry::Divider);
             v.push(share(route));
             v
         }
-        Route::Album(_) => {
+        Route::Playlist(id) => {
+            let uri = format!("spotify:playlist:{id}");
+            let mut v = vec![
+                queue,
+                Item::new("Start a Jam", Action::StartJam(Some(route.clone()))).icon("m_jam").entry(),
+                Entry::Divider,
+                library(m.saved),
+            ];
+            v.push(Item::unavailable("Download").icon("m_download").entry());
+            v.push(Entry::Divider);
+            v.push(exclude_item(uri.clone(), m));
+            v.push(report_item(&uri));
+            if m.saved {
+                v.extend(folder_items(id, m));
+            }
+            v.push(
+                Item::submenu("Add to other playlist", playlist_targets(m.own, None, Some(route.clone()), Some(id)))
+                    .icon("plus")
+                    .enabled(m.has_tracks)
+                    .entry(),
+            );
+            v.push(Entry::Divider);
+            v.push(share(route));
+            v
+        }
+        Route::Album(id) => {
             vec![
                 queue,
-                Item::unavailable("Go to artist radio").icon("m_radio").entry(),
+                Item::new("Go to album radio", Action::Radio(format!("spotify:album:{id}"))).icon("m_radio").entry(),
                 Entry::Divider,
                 library(m.saved),
                 Item::unavailable("Download").icon("m_download").entry(),
@@ -384,9 +502,13 @@ pub fn page_entries(route: &Route, tile: &Tile, m: &MenuCtx) -> Vec<Entry> {
             } else {
                 Item::new("Follow", Action::ToggleFollowArtist(id.clone())).icon("m_follow").entry()
             },
-            Item::unavailable("Don't play this artist").icon("m_block").entry(),
-            Item::unavailable("Go to artist radio").icon("m_radio").entry(),
-            Item::unavailable("Report").icon("m_report").entry(),
+            if m.banned {
+                Item::new("Allow playing this artist", Action::ToggleArtistBan(format!("spotify:artist:{id}"))).icon("m_block").entry()
+            } else {
+                Item::new("Don't play this artist", Action::ToggleArtistBan(format!("spotify:artist:{id}"))).icon("m_block").entry()
+            },
+            Item::new("Go to artist radio", Action::Radio(format!("spotify:artist:{id}"))).icon("m_radio").entry(),
+            report_item(&format!("spotify:artist:{id}")),
             Entry::Divider,
             share(route),
         ],
@@ -403,7 +525,12 @@ pub fn page_entries(route: &Route, tile: &Tile, m: &MenuCtx) -> Vec<Entry> {
         Route::Browse(uri) if uri.starts_with("spotify:user:") => {
             let id = uri.trim_start_matches("spotify:user:").to_string();
             vec![
-                Item::unavailable("Follow").icon("m_follow").entry(),
+                if m.saved {
+                    Item::new("Unfollow", Action::ToggleFollowUser(id.clone())).icon("m_unfollow").entry()
+                } else {
+                    Item::new("Follow", Action::ToggleFollowUser(id.clone())).icon("m_follow").entry()
+                },
+                report_item(uri),
                 Entry::Divider,
                 Item::submenu(
                     "Share",
@@ -414,6 +541,12 @@ pub fn page_entries(route: &Route, tile: &Tile, m: &MenuCtx) -> Vec<Entry> {
                 .entry(),
             ]
         }
+        Route::Folder(hash) => vec![
+            Item::new("Rename", Action::RenameFolder(hash.clone())).icon("m_pencil").entry(),
+            Item::new("Delete", Action::DeleteFolder(hash.clone())).icon("m_trash").key("⌫").entry(),
+            Entry::Divider,
+            Item::new("Create folder", Action::NewFolder(None)).icon("m_folder").entry(),
+        ],
         _ => Vec::new(),
     }
 }
@@ -432,20 +565,27 @@ pub fn library_entries() -> Vec<Entry> {
             icon: "m_blend",
             title: "Blend".into(),
             subtitle: "Combine tastes in a shared playlist with friends".into(),
-            enabled: false,
-            action: None,
+            enabled: true,
+            action: Some(Action::NewBlend),
         },
-        Entry::Rich { icon: "m_folder", title: "Folder".into(), subtitle: "Organize your playlists".into(), enabled: false, action: None },
+        Entry::Rich {
+            icon: "m_folder",
+            title: "Folder".into(),
+            subtitle: "Organize your playlists".into(),
+            enabled: true,
+            action: Some(Action::NewFolder(None)),
+        },
     ]
 }
 
 /// The avatar menu, as in Spotify's desktop app.
-pub fn account_entries(user_id: Option<&str>) -> Vec<Entry> {
+pub fn account_entries(user_id: Option<&str>, private_session: bool) -> Vec<Entry> {
     vec![
         Item::new("Account", Action::OpenUrl(ACCOUNT_URL.into())).external().entry(),
         Item { enabled: user_id.is_some(), ..Item::new("Profile", Action::OpenUrl(profile_url(user_id.unwrap_or_default()))) }.entry(),
         Item::new("Support", Action::OpenUrl(SUPPORT_URL.into())).external().entry(),
-        Item::unavailable("Private session").entry(),
+        // A green check at the right while it's on, as Spotify's menu shows.
+        Item { accent: private_session, ..Item::new("Private session", Action::TogglePrivateSession) }.entry(),
         Item::new("Settings", Action::Settings).entry(),
         Entry::Divider,
         Item::new("Log out", Action::LogOut).entry(),
@@ -543,14 +683,36 @@ impl Root {
             }
             _ => false,
         };
-        let m = MenuCtx { own: &own, liked: false, saved, owned, public, has_tracks, in_own_playlist: None, current: false };
+        let folders = self.folder_list();
+        let mut m = MenuCtx::new(&own, &folders);
+        m.saved = saved;
+        m.owned = owned;
+        m.public = public;
+        m.has_tracks = has_tracks;
+        match route {
+            Route::Playlist(id) => {
+                m.excluded = self.excluded.get(&format!("spotify:playlist:{id}")).copied().unwrap_or(false);
+                m.on_profile = self.rootlist.as_ref().is_some_and(|r| r.published.contains(id));
+                m.in_folder = self.rootlist.as_ref().and_then(|r| r.folder_of(id)).map(|f| f.hash.clone());
+            }
+            Route::Artist(id) => m.banned = self.banned.get(&format!("spotify:artist:{id}")).copied().unwrap_or(false),
+            Route::Browse(uri) if uri.starts_with("spotify:user:") => {
+                m.saved = self.following_users.get(uri.trim_start_matches("spotify:user:")).copied().unwrap_or(false)
+            }
+            _ => {}
+        }
         page_entries(route, tile, &m)
+    }
+
+    /// Your folders, outermost first: (hash, name).
+    pub fn folder_list(&self) -> Vec<(String, String)> {
+        self.rootlist.as_ref().map(|r| r.folders.iter().map(|f| (f.hash.clone(), f.name.clone())).collect()).unwrap_or_default()
     }
 
     pub fn popup_entries(&self, kind: &PopupKind) -> Vec<Entry> {
         match kind {
             PopupKind::Library => library_entries(),
-            PopupKind::Account => account_entries(self.me.as_ref().map(|m| m.id.as_str())),
+            PopupKind::Account => account_entries(self.me.as_ref().map(|m| m.id.as_str()), self.private_session),
             PopupKind::Collection(route) => {
                 let tile = self.page_tile(route);
                 self.page_ctx_entries(route, &tile)
@@ -564,7 +726,12 @@ impl Root {
                 };
                 let saved = t.id.as_ref().is_some_and(|id| self.saved_episode_ids.contains(id));
                 let current = self.playback.current().is_some_and(|c| c.uri == t.uri);
-                let m = MenuCtx { own: &own, liked: self.is_liked(t), saved, owned: false, public: false, has_tracks: true, in_own_playlist, current };
+                let mut m = MenuCtx::new(&own, &[]);
+                m.liked = self.is_liked(t);
+                m.saved = saved;
+                m.has_tracks = true;
+                m.in_own_playlist = in_own_playlist;
+                m.current = current;
                 track_entries(t, &m)
             }
             PopupKind::Devices => Vec::new(),
@@ -748,6 +915,7 @@ impl Root {
                             }
                         }))
                         .when(it.external, |d| d.child(icon("m_external", px(16.), icon_fg)))
+                        .when(it.accent, |d| d.child(icon("check", px(16.), theme::green())))
                         .when(has_sub, |d| d.child(icon("m_submenu", px(16.), if it.enabled { theme::text().into() } else { icon_fg })));
                     if sub_open {
                         let sub = it.sub.clone().unwrap_or_default();
@@ -986,7 +1154,7 @@ mod tests {
     }
 
     fn ctx<'a>(own: &'a [(String, String)]) -> MenuCtx<'a> {
-        MenuCtx { own, liked: false, saved: false, owned: false, public: false, has_tracks: true, in_own_playlist: None, current: false }
+        MenuCtx { has_tracks: true, ..MenuCtx::new(own, &[]) }
     }
 
     fn tile(route: Route) -> Tile {
@@ -1001,10 +1169,10 @@ mod tests {
         assert_eq!(
             labels(&page_entries(&r, &tile(r.clone()), &m)),
             [
-                "Add to queue", "Start a Jam (disabled)", "---", "Add to profile (disabled)", "---",
-                "Edit details (disabled)", "Delete", "Download (disabled)", "---", "Make private",
-                "Invite collaborators (disabled)", "Exclude from your taste profile (disabled)",
-                "Move to folder (disabled)", "Add to other playlist >", "---", "Share >",
+                "Add to queue", "Start a Jam", "---", "Add to profile", "---",
+                "Edit details", "Delete", "Download (disabled)", "---", "Make private",
+                "Invite collaborators", "Exclude from your taste profile",
+                "Move to folder >", "Add to other playlist >", "---", "Share >",
             ]
         );
     }
@@ -1022,7 +1190,7 @@ mod tests {
             labels(&track_entries(&t, &ctx(&own))),
             [
                 "Add to playlist >", "Save to your Liked Songs", "Add to queue", "---",
-                "Go to song radio (disabled)", "Go to artist >", "Go to album", "View credits (disabled)", "---", "Share >",
+                "Go to song radio", "Go to artist >", "Go to album", "View credits (disabled)", "---", "Share >",
             ]
         );
         let m = MenuCtx { in_own_playlist: Some("p1".into()), liked: true, ..ctx(&own) };
@@ -1042,10 +1210,25 @@ mod tests {
 
     #[test]
     fn account_menu_layout() {
-        let m = account_entries(Some("ada1"));
-        assert_eq!(labels(&m), ["Account", "Profile", "Support", "Private session (disabled)", "Settings", "---", "Log out"]);
+        let m = account_entries(Some("ada1"), false);
+        assert_eq!(labels(&m), ["Account", "Profile", "Support", "Private session", "Settings", "---", "Log out"]);
+        assert!(matches!(&account_entries(None, true)[3], Entry::Item(Item { accent: true, .. })));
         assert!(matches!(&m[1], Entry::Item(Item { action: Some(Action::OpenUrl(u)), .. }) if u == "https://open.spotify.com/user/ada1"));
-        assert_eq!(labels(&account_entries(None))[1], "Profile (disabled)");
+        assert_eq!(labels(&account_entries(None, false))[1], "Profile (disabled)");
+    }
+
+    #[test]
+    fn move_to_folder_lists_other_folders() {
+        let folders = vec![("f1".to_string(), "Road".to_string()), ("f2".to_string(), "Gym".to_string())];
+        let r = Route::Playlist("p1".into());
+        let m = MenuCtx { owned: true, in_folder: Some("f1".into()), ..MenuCtx::new(&[], &folders) };
+        let entries = page_entries(&r, &tile(r.clone()), &m);
+        let mv = entries.iter().find_map(|e| match e {
+            Entry::Item(Item { label, sub: Some(sub), .. }) if label == "Move to folder" => Some(labels(sub)),
+            _ => None,
+        });
+        assert_eq!(mv.unwrap(), ["Create folder", "---", "Gym"]);
+        assert!(labels(&entries).contains(&"Remove from folders".to_string()));
     }
 
     #[test]
