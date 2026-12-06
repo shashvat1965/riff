@@ -517,6 +517,12 @@ pub fn cover_img_faded(image: Arc<gpui::RenderImage>, size: Pixels, radius: Pixe
     if round { boxed.rounded_full().child(i) } else { boxed.rounded(radius).child(i) }
 }
 
+/// A square cover rounded on the left only (home shortcut tiles).
+pub fn cover_img_left(image: Arc<gpui::RenderImage>, size: Pixels, radius: Pixels, alpha: f32) -> Div {
+    let i = img(image).size(size).flex_none().object_fit(ObjectFit::Cover).opacity(alpha).rounded_l(radius);
+    div().size(size).flex_none().overflow_hidden().bg(theme::highlight()).rounded_l(radius).child(i)
+}
+
 pub fn rgb_hex(hex: u32) -> gpui::Rgba {
     gpui::rgb(hex)
 }

@@ -490,7 +490,14 @@ impl Root {
     }
 
     fn render_shortcut(&mut self, ix: usize, tile: Tile, cx: &mut Context<Self>) -> AnyElement {
-        let cover = self.tile_cover(&tile, px(48.), px(0.), cx);
+        // Spotify rounds the art's left corners with the card (gpui's overflow clip is
+        // rectangular, so the picture has to carry the rounding itself).
+        let plain = !matches!(tile.kind, TileKind::Liked | TileKind::Folder | TileKind::Artist | TileKind::Profile)
+            && tile.route != Route::Episodes;
+        let cover = match plain.then(|| self.image_faded(tile.image.as_deref(), 48., cx)).flatten() {
+            Some((image, alpha)) => super::cover_img_left(image, px(48.), px(4.), alpha).into_any_element(),
+            None => self.tile_cover(&tile, px(48.), px(4.), cx),
+        };
         let playing = self.playback.is_current_context(&tile.route) && self.playback.playing;
         let route = tile.route.clone();
         let play = tile.route.clone();
