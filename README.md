@@ -22,8 +22,11 @@ all processes of each app):
 | Spotify desktop app | ~1,290 MB | 7 |
 | **Riff** (UI + Soloist audio) | **~300 MB** | 3 |
 
-Library and home render from a local cache in about 0.15 s after launch;
-opening Liked Songs with 3,000+ tracks takes about 0.2 s.
+Library and home render from a local cache in about 0.12 s after launch;
+opening Liked Songs with 3,000+ tracks takes about 0.2 s. Idle, Riff uses
+157 MB against Spotify's 1,092 MB, and the app is 34 MB against 428 MB. See
+[Benchmarks](docs/BENCHMARKS.md) for the full numbers and the scripts to
+measure them yourself.
 
 ## Features
 
